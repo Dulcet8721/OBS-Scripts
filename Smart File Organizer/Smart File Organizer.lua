@@ -868,20 +868,12 @@ local function subscribe_scene_items()
         return
     end
     local cb = mark_source_refresh_pending
-    if obs.signal_handler_connect(handler, "item_add", cb)
-        and obs.signal_handler_connect(handler, "item_remove", cb)
-        and obs.signal_handler_connect(handler, "rename", cb) then
-        STATE.scene_item_source = scene
-        STATE.scene_item_handler = handler
-        STATE.scene_item_cb = cb
-        return
-    end
-    pcall(function()
-        obs.signal_handler_disconnect(handler, "item_add", cb)
-        obs.signal_handler_disconnect(handler, "item_remove", cb)
-        obs.signal_handler_disconnect(handler, "rename", cb)
-    end)
-    obs.obs_source_release(scene)
+    obs.signal_handler_connect(handler, "item_add", cb)
+    obs.signal_handler_connect(handler, "item_remove", cb)
+    obs.signal_handler_connect(handler, "rename", cb)
+    STATE.scene_item_source = scene
+    STATE.scene_item_handler = handler
+    STATE.scene_item_cb = cb
 end
 
 local function rescan_sources()
@@ -900,22 +892,20 @@ local function rescan_sources()
                 if not handler then return end
                 local info = { handler = handler }
                 local change_cb = mark_source_refresh_pending
-                if obs.signal_handler_connect(handler, "update", change_cb) then
-                    obs.signal_handler_connect(handler, "rename", change_cb)
-                    info.change_cb = change_cb
-                end
+                obs.signal_handler_connect(handler, "update", change_cb)
+                obs.signal_handler_connect(handler, "rename", change_cb)
+                info.change_cb = change_cb
                 if id == "game_capture" then
                     local cb = make_capture_callback(source)
-                    if obs.signal_handler_connect(handler, "hooked", cb) then
-                        obs.signal_handler_connect(handler, "unhooked", cb)
-                        info.hook_cb = cb
-                        local hooked, exe = get_hooked_info(source)
-                        if hooked and exe and exe ~= "" then
-                            local key = normalize_exe_name(exe)
-                            if key ~= "" then
-                                STATE.source_exe[source] = key
-                                STATE.game_capture_exes[key] = true
-                            end
+                    obs.signal_handler_connect(handler, "hooked", cb)
+                    obs.signal_handler_connect(handler, "unhooked", cb)
+                    info.hook_cb = cb
+                    local hooked, exe = get_hooked_info(source)
+                    if hooked and exe and exe ~= "" then
+                        local key = normalize_exe_name(exe)
+                        if key ~= "" then
+                            STATE.source_exe[source] = key
+                            STATE.game_capture_exes[key] = true
                         end
                     end
                 else
@@ -933,10 +923,8 @@ local function rescan_sources()
                         end
                     end
                 end
-                if info.hook_cb or info.change_cb then
-                    obs.obs_source_get_ref(source)
-                    STATE.source_signals[source] = info
-                end
+                obs.obs_source_get_ref(source)
+                STATE.source_signals[source] = info
             end)
         end
         obs.sceneitem_list_release(items)

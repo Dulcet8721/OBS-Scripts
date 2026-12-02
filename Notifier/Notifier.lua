@@ -552,7 +552,6 @@ local function mp4_video_duration(path)
     end)
     kernel32.CloseHandle(h)
     if not ok then
-        print("[Notifier] mp4 duration parse failed: " .. tostring(err))
         return nil
     end
     return result
@@ -1043,7 +1042,7 @@ local function ensure_notification_class()
     local wc = ffi.new("WNDCLASSEXA")
     wc.cbSize = ffi.sizeof("WNDCLASSEXA")
     wc.style = WIN.CS_HREDRAW + WIN.CS_VREDRAW
-    wc.lpfnWndProc = ffi.cast("WNDPROC", user32.DefWindowProcA) -- Явное приведение типов для безопасности
+    wc.lpfnWndProc = ffi.cast("WNDPROC", user32.DefWindowProcA)
     wc.hInstance = STATE.popup_hinstance
     wc.hbrBackground = nil
     wc.lpszClassName = WND_CLASS_NAME
@@ -1285,7 +1284,6 @@ local function on_frontend_event(event)
         handle_obs_event(title_for_screenshot(), path, "screenshot")
     elseif event == obs.OBS_FRONTEND_EVENT_EXIT then
         STATE.exiting = true
-        -- ВАЖНО: Мы больше не удаляем колбэк здесь! Это ломало итератор событий OBS.
     end
 end
 

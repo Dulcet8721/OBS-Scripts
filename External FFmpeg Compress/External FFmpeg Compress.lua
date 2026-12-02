@@ -344,7 +344,6 @@ local function finalize_compression_success()
 end
 
 local function finalize_compression_failure()
-    print("[External FFmpeg Compress] all ffmpeg attempts failed for: " .. tostring(comp_state and comp_state.output_path or "?"))
     comp_state = nil
 end
 
@@ -362,7 +361,6 @@ local function launch_attempt(index)
     local cmd = build_ffmpeg_cmd(comp_state.input_path, comp_state.output_path, comp_state.crf, hwaccel, comp_state.res_enabled, comp_state.res_height, comp_state.fps_enabled, comp_state.fps_rate)
     local h, pid, err = spawn_hidden(cmd)
     if not h then
-        print("[External FFmpeg Compress] spawn failed (" .. tostring(hwaccel or "software") .. "): " .. tostring(err))
         launch_attempt(index + 1)
         return
     end
@@ -374,7 +372,6 @@ local function start_compression(in_path, crf, hw_enabled, res_enabled, res_heig
     if comp_state then return false end
     if in_path == nil or in_path == "" then return false end
     if not file_exists(in_path) then
-        print("[External FFmpeg Compress] input file not found: " .. tostring(in_path))
         return false
     end
     local dir, filename = in_path:match("^(.*[/\\])(.-)$")

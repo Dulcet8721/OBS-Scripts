@@ -704,6 +704,30 @@ local function handle_ffmpeg_done(job)
     job.phase = "done"
 end
 
+local function original_is_safe_to_replace(job)
+    if not job.path or not file_exists(job.path) then
+        return false
+    end
+    if job.original_size then
+        local current = get_file_size(job.path)
+        if not current or current ~= job.original_size then
+            return false
+        end
+    end
+    return true
+end
+
+local function replace_original_with_output(job)
+    if not original_is_safe_to_replace(job) then
+        return false
+    end
+    local ws, wd = utf8_to_wide(job.output_path), utf8_to_wide(job.path)
+    if not ws or not wd then
+        return false
+    end
+    return kernel32.MoveFileExW(ws, wd, 1) ~= 0
+end
+
 local function finish_trim_job(job, success)
     if success then
         local final_path
@@ -711,17 +735,14 @@ local function finish_trim_job(job, success)
             if job.keep_source then
                 final_path = job.path
             else
-                delete_file(job.path)
-                local ws, wd = utf8_to_wide(job.output_path), utf8_to_wide(job.path)
-                local ok = ws and wd and kernel32.MoveFileExW(ws, wd, 1) ~= 0
-                if ok and file_exists(job.path) then
+                if replace_original_with_output(job) then
                     final_path = job.path
                 else
                     final_path = job.output_path
                 end
             end
         else
-            if job.path and job.path ~= job.output_path then
+            if job.path and job.path ~= job.output_path and original_is_safe_to_replace(job) then
                 delete_file(job.path)
             end
             final_path = job.output_path
@@ -773,7 +794,16 @@ local function enqueue_trim(path, slot, duration, T_save, T_saving, is_main)
     if not effective_enabled then return end
     if not path or path == "" then return end
     if not file_exists(path) then return end
-    table.insert(trim_queue, {path = path, slot = slot, duration = duration, T_save = T_save, T_saving = T_saving, is_main = is_main or false, phase = "pending"})
+    table.insert(trim_queue, {
+        path = path,
+        slot = slot,
+        duration = duration,
+        T_save = T_save,
+        T_saving = T_saving,
+        is_main = is_main or false,
+        original_size = get_file_size(path),
+        phase = "pending"
+    })
 end
 
 local function try_next_trim()

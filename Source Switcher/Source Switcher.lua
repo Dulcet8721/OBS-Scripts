@@ -25,6 +25,7 @@ local INVALID_HANDLE_VALUE = ffi.cast("HANDLE", -1)
 local NULL_HWND = ffi.cast("HWND", 0)
 local RESET_DELAY_MS = 3000
 local DISPLAY_CHECK_DELAY_MS = 500
+local SCENE_EVENT_DEBOUNCE_MS = 200
 local LOCALE_BASENAME = "Source Switcher"
 local default_loc = nil
 local current_loc = nil
@@ -38,6 +39,10 @@ local active = false
 local game_item, display_item = nil, nil
 local window_items = {}
 local hooked_ok, unhooked_ok = false, false
+local signals_handler = nil
+local signals_source_ref = nil
+local detach_managed_sources
+local cancel_display_check
 local resetting = false
 local reset_start_time = 0
 local last_foreground_hwnd = nil
@@ -48,7 +53,9 @@ local blacklist_str_val = ""
 local blacklist_active = false
 local scene_blacklist = {}
 local scene_blacklist_str_val = ""
-local game_item_hidden_by_script = false
+local hidden_game_by_scene = {}
+local current_scene_name_cache = ""
+local current_scene_uuid_cache = ""
 local obs_fully_loaded = false
 local initialized = false
 local display_check_pending = nil
@@ -57,7 +64,12 @@ local scene_change_connected = false
 local window_sources_data = {}
 local scene_sources_signals = {}
 local needs_refresh = false
+local needs_display_check = false
+local collection_changed = false
+local collection_changed_at = 0
+local last_scene_refresh_ms = 0
 local current_scene_handler = nil
+local current_scene_source_ref = nil
 local scene_item_modified_cb = nil
 
 local function now_ms()
@@ -119,6 +131,34 @@ local function get_current_scene_name()
     return name
 end
 
+local function get_current_scene_uuid()
+    local src = obs.obs_frontend_get_current_scene()
+    if src == nil then return nil end
+    local uuid = obs.obs_source_get_uuid and obs.obs_source_get_uuid(src) or nil
+    obs.obs_source_release(src)
+    return uuid
+end
+
+local function current_scene_key()
+    if current_scene_uuid_cache ~= "" then
+        return current_scene_uuid_cache
+    end
+    return current_scene_name_cache
+end
+
+local function retain_sceneitem(item)
+    if item and obs.obs_sceneitem_addref then
+        obs.obs_sceneitem_addref(item)
+    end
+    return item
+end
+
+local function release_sceneitem(item)
+    if item and obs.obs_sceneitem_addref and obs.obs_sceneitem_release then
+        pcall(obs.obs_sceneitem_release, item)
+    end
+end
+
 local function apply_stretch_to_item(item)
     if item == nil then return end
     local canvas_w, canvas_h = get_canvas_size()
@@ -142,6 +182,9 @@ end
 local function set_visible(item, visible)
     if item == nil then return end
     obs.obs_sceneitem_set_visible(item, visible)
+    if visible and item == game_item then
+        hidden_game_by_scene[current_scene_key()] = nil
+    end
 end
 
 local function show_game()
@@ -217,15 +260,14 @@ local function hide_game_if_visible()
     if not game_item then return end
     if obs.obs_sceneitem_visible(game_item) then
         set_visible(game_item, false)
-        game_item_hidden_by_script = true
+        hidden_game_by_scene[current_scene_key()] = true
     end
 end
 
 local function show_game_if_hidden_by_script()
     if not game_item then return end
-    if game_item_hidden_by_script then
+    if hidden_game_by_scene[current_scene_key()] then
         set_visible(game_item, true)
-        game_item_hidden_by_script = false
     end
 end
 
@@ -274,9 +316,7 @@ local function apply_visibility_state()
     if not active then
         if not game_item then return end
         if blacklist_hit then
-            if not is_captured then
-                hide_game_if_visible()
-            end
+            hide_game_if_visible()
         else
             show_game_if_hidden_by_script()
         end
@@ -289,7 +329,7 @@ local function apply_visibility_state()
         end
     end
     if blacklist_hit then
-        set_visible(game_item, false)
+        hide_game_if_visible()
         if next(matching_windows) then
             show_windows(matching_windows)
             if stretch_enabled then
@@ -375,33 +415,48 @@ local function on_unhooked()
     end
 end
 
+local function disconnect_signals_switcher()
+    if signals_handler then
+        if hooked_ok then
+            pcall(obs.signal_handler_disconnect, signals_handler, "hooked", on_hooked)
+        end
+        if unhooked_ok then
+            pcall(obs.signal_handler_disconnect, signals_handler, "unhooked", on_unhooked)
+        end
+    end
+    hooked_ok = false
+    unhooked_ok = false
+    signals_handler = nil
+    if signals_source_ref then
+        pcall(obs.obs_source_release, signals_source_ref)
+        signals_source_ref = nil
+    end
+end
+
 local function connect_signals_switcher()
     if game_item == nil then return end
     local source = obs.obs_sceneitem_get_source(game_item)
     if source == nil then return end
     local handler = obs.obs_source_get_signal_handler(source)
     if not handler then return end
+    local ref = obs.obs_source_get_ref and obs.obs_source_get_ref(source) or nil
+    if not ref then return end
+    if signals_handler ~= handler then
+        disconnect_signals_switcher()
+        signals_handler = handler
+    end
+    if signals_source_ref then
+        pcall(obs.obs_source_release, ref)
+    else
+        signals_source_ref = ref
+    end
     if not hooked_ok then
-        hooked_ok = obs.signal_handler_connect(handler, "hooked", on_hooked)
+        obs.signal_handler_connect(handler, "hooked", on_hooked)
+        hooked_ok = true
     end
     if not unhooked_ok then
-        unhooked_ok = obs.signal_handler_connect(handler, "unhooked", on_unhooked)
-    end
-end
-
-local function disconnect_signals_switcher()
-    if game_item == nil then return end
-    local source = obs.obs_sceneitem_get_source(game_item)
-    if source == nil then return end
-    local handler = obs.obs_source_get_signal_handler(source)
-    if not handler then return end
-    if hooked_ok then
-        obs.signal_handler_disconnect(handler, "hooked", on_hooked)
-        hooked_ok = false
-    end
-    if unhooked_ok then
-        obs.signal_handler_disconnect(handler, "unhooked", on_unhooked)
-        unhooked_ok = false
+        obs.signal_handler_connect(handler, "unhooked", on_unhooked)
+        unhooked_ok = true
     end
 end
 
@@ -439,29 +494,32 @@ local function clear_window_sources_data()
             obs.signal_handler_disconnect(handler, "update", data.cb)
             obs.signal_handler_disconnect(handler, "rename", data.cb)
         end
+        if data.ref then
+            pcall(obs.obs_source_release, data.ref)
+        end
     end
     scene_sources_signals = {}
     window_sources_data = {}
+    for _, item in pairs(window_items) do
+        release_sceneitem(item)
+    end
     window_items = {}
 end
 
 local function teardown_active_switcher()
     disconnect_signals_switcher()
     clear_window_sources_data()
+    release_sceneitem(game_item)
+    release_sceneitem(display_item)
     active = false
     resetting = false
     blacklist_active = false
     game_item = nil
     display_item = nil
-    game_item_hidden_by_script = false
 end
 
 local function on_scene_item_modified(cd)
-    if active then
-        teardown_active_switcher()
-    else
-        disconnect_signals_switcher()
-    end
+    teardown_active_switcher()
     needs_refresh = true
 end
 
@@ -469,40 +527,49 @@ local function disconnect_scene_signals()
     if current_scene_handler and scene_item_modified_cb then
         obs.signal_handler_disconnect(current_scene_handler, "item_add", scene_item_modified_cb)
         obs.signal_handler_disconnect(current_scene_handler, "item_remove", scene_item_modified_cb)
-        obs.signal_handler_disconnect(current_scene_handler, "rename", scene_item_modified_cb)
     end
     current_scene_handler = nil
     scene_item_modified_cb = nil
+    if current_scene_source_ref then
+        pcall(obs.obs_source_release, current_scene_source_ref)
+        current_scene_source_ref = nil
+    end
 end
 
 local function connect_scene_signals(scene)
     disconnect_scene_signals()
     local source = obs.obs_scene_get_source(scene)
-    if source then
-        current_scene_handler = obs.obs_source_get_signal_handler(source)
-        if current_scene_handler then
-            scene_item_modified_cb = on_scene_item_modified
-            obs.signal_handler_connect(current_scene_handler, "item_add", scene_item_modified_cb)
-            obs.signal_handler_connect(current_scene_handler, "item_remove", scene_item_modified_cb)
-            obs.signal_handler_connect(current_scene_handler, "rename", scene_item_modified_cb)
-        end
+    if not source then return end
+    local ref = obs.obs_source_get_ref and obs.obs_source_get_ref(source) or nil
+    if not ref then return end
+    local handler = obs.obs_source_get_signal_handler(source)
+    if not handler then
+        pcall(obs.obs_source_release, ref)
+        return
     end
+    current_scene_source_ref = ref
+    current_scene_handler = handler
+    scene_item_modified_cb = on_scene_item_modified
+    obs.signal_handler_connect(current_scene_handler, "item_add", scene_item_modified_cb)
+    obs.signal_handler_connect(current_scene_handler, "item_remove", scene_item_modified_cb)
 end
 
 local function init_switcher_items()
     local scene = get_current_scene()
     if not scene then return false end
     connect_scene_signals(scene)
+    release_sceneitem(game_item)
     if game_source_name ~= "" then
-        game_item = obs.obs_scene_find_source(scene, game_source_name)
+        game_item = retain_sceneitem(obs.obs_scene_find_source(scene, game_source_name))
     else
         game_item = nil
     end
     if not active then
         return game_item ~= nil
     end
+    release_sceneitem(display_item)
     if display_source_name ~= "" then
-        display_item = obs.obs_scene_find_source(scene, display_source_name)
+        display_item = retain_sceneitem(obs.obs_scene_find_source(scene, display_source_name))
     else
         display_item = nil
     end
@@ -513,13 +580,18 @@ local function init_switcher_items()
             local source = obs.obs_sceneitem_get_source(item)
             if source then
                 local handler = obs.obs_source_get_signal_handler(source)
-                if handler then
-                    local cb = function()
-                        needs_refresh = true
+                local ref = obs.obs_source_get_ref and obs.obs_source_get_ref(source) or nil
+                if ref then
+                    if not handler or scene_sources_signals[source] then
+                        pcall(obs.obs_source_release, ref)
+                    else
+                        local cb = function()
+                            needs_refresh = true
+                        end
+                        obs.signal_handler_connect(handler, "update", cb)
+                        obs.signal_handler_connect(handler, "rename", cb)
+                        scene_sources_signals[source] = { cb = cb, ref = ref }
                     end
-                    obs.signal_handler_connect(handler, "update", cb)
-                    obs.signal_handler_connect(handler, "rename", cb)
-                    scene_sources_signals[source] = { cb = cb }
                 end
             end
         end
@@ -535,7 +607,8 @@ local function init_switcher_items()
                     local proc = get_window_source_process(source)
                     if proc then
                         window_sources_data[trimmed] = { process = proc }
-                        window_items[trimmed] = item
+                        release_sceneitem(window_items[trimmed])
+                        window_items[trimmed] = retain_sceneitem(item)
                     end
                 end
             end
@@ -546,6 +619,7 @@ local function init_switcher_items()
     local valid = (window_count >= 1) or (game_item ~= nil and display_item ~= nil)
     if not valid then
         clear_window_sources_data()
+        release_sceneitem(display_item)
         display_item = nil
         return false
     end
@@ -585,20 +659,56 @@ local function is_current_scene_blacklisted()
     return scene_blacklist[name] == true
 end
 
-local function refresh_switcher()
-    if game_item and game_item_hidden_by_script then
-        set_visible(game_item, true)
+local function update_blacklist_active()
+    last_foreground_hwnd = user32.GetForegroundWindow()
+    pending_visibility_check = false
+    blacklist_active = false
+    if not last_foreground_hwnd then return end
+    local proc_name = get_process_name_from_hwnd(last_foreground_hwnd)
+    if proc_name and blacklist[proc_name] then
+        blacklist_active = true
     end
+end
+
+local function init_blacklist_items()
+    local scene = get_current_scene()
+    if not scene then return false end
+    connect_scene_signals(scene)
+    release_sceneitem(game_item)
+    if game_source_name ~= "" then
+        game_item = retain_sceneitem(obs.obs_scene_find_source(scene, game_source_name))
+    else
+        game_item = nil
+    end
+    return game_item ~= nil
+end
+
+local function refresh_switcher()
+    current_scene_name_cache = get_current_scene_name() or ""
+    current_scene_uuid_cache = get_current_scene_uuid() or ""
+    local scene_blacklisted = is_current_scene_blacklisted()
+    local switcher_active = switcher_enabled and not scene_blacklisted
+
     disconnect_signals_switcher()
     disconnect_scene_signals()
     clear_window_sources_data()
+    release_sceneitem(game_item)
+    release_sceneitem(display_item)
     active = false
+    resetting = false
     game_item = nil
     display_item = nil
-    game_item_hidden_by_script = false
     is_captured = false
-    local scene_blacklisted = is_current_scene_blacklisted()
-    active = switcher_enabled and not scene_blacklisted
+
+    if not switcher_active then
+        cancel_display_check()
+        init_blacklist_items()
+        update_blacklist_active()
+        apply_visibility_state()
+        return
+    end
+
+    active = true
     local ok = init_switcher_items()
     if not ok then
         active = false
@@ -617,15 +727,7 @@ local function refresh_switcher()
             end
         end
     end
-    last_foreground_hwnd = user32.GetForegroundWindow()
-    pending_visibility_check = false
-    blacklist_active = false
-    if last_foreground_hwnd then
-        local proc_name = get_process_name_from_hwnd(last_foreground_hwnd)
-        if proc_name and blacklist[proc_name] then
-            blacklist_active = true
-        end
-    end
+    update_blacklist_active()
     apply_visibility_state()
 end
 
@@ -647,13 +749,35 @@ local function perform_display_check(item, hide_back)
     end
 end
 
+local function release_pending_item(pending)
+    if not pending or not pending.item then return end
+    if type(obs.obs_sceneitem_release) == "function" then
+        pcall(obs.obs_sceneitem_release, pending.item)
+    end
+end
+
+cancel_display_check = function()
+    if not display_check_pending then return end
+    local pending = display_check_pending
+    display_check_pending = nil
+    if pending.restore_hidden and pending.item then
+        pcall(obs.obs_sceneitem_set_visible, pending.item, false)
+    end
+    release_pending_item(pending)
+end
+
 local function check_display_source()
+    cancel_display_check()
+    if not switcher_enabled then return end
+    if is_current_scene_blacklisted() then return end
     if not display_check_enabled then return end
     if display_source_name == nil or display_source_name == "" then return end
     local scene = get_current_scene()
     if not scene then return end
     local item = obs.obs_scene_find_source(scene, display_source_name)
     if not item then return end
+    if type(obs.obs_sceneitem_addref) ~= "function" then return end
+    obs.obs_sceneitem_addref(item)
     local was_visible = obs.obs_sceneitem_visible(item)
     if not was_visible then
         obs.obs_sceneitem_set_visible(item, true)
@@ -668,23 +792,56 @@ end
 local function tick_display_check()
     if not display_check_pending then return end
     if now_ms() - display_check_pending.start_time < DISPLAY_CHECK_DELAY_MS then return end
-    local item = display_check_pending.item
+    local pending = display_check_pending
+    display_check_pending = nil
+    local item = pending.item
+    if not item then return end
     local source = obs.obs_sceneitem_get_source(item)
     if source == nil then
-        display_check_pending = nil
+        release_pending_item(pending)
         return
     end
     local width = obs.obs_source_get_width(source)
     local height = obs.obs_source_get_height(source)
-    local restore_hidden = display_check_pending.restore_hidden
-    display_check_pending = nil
     if width == 0 or height == 0 then
         if obs.obs_frontend_open_source_properties ~= nil then
             obs.obs_frontend_open_source_properties(source)
         end
     end
-    if restore_hidden then
+    if pending.restore_hidden then
         obs.obs_sceneitem_set_visible(item, false)
+    end
+    release_pending_item(pending)
+end
+
+local function handle_scene_identity_change()
+    local old_name = current_scene_name_cache
+    local old_uuid = current_scene_uuid_cache
+    local new_name = get_current_scene_name() or ""
+    local new_uuid = get_current_scene_uuid() or ""
+    if new_uuid == "" and new_name == old_name then
+        new_uuid = old_uuid
+    end
+    if new_name == old_name and new_uuid == old_uuid then
+        return
+    end
+
+    local old_blacklisted = scene_blacklist[old_name] == true
+    local new_blacklisted = scene_blacklist[new_name] == true
+    current_scene_name_cache = new_name
+    current_scene_uuid_cache = new_uuid
+
+    local uuid_known = old_uuid ~= "" and new_uuid ~= ""
+    local refresh
+    if uuid_known then
+        refresh = new_uuid ~= old_uuid or old_blacklisted ~= new_blacklisted
+    else
+        refresh = new_name ~= old_name or old_blacklisted ~= new_blacklisted
+    end
+
+    if refresh then
+        needs_refresh = true
+        needs_display_check = not new_blacklisted
     end
 end
 
@@ -693,13 +850,30 @@ local function on_scene_changed(event, data)
         obs_fully_loaded = true
         if not initialized then
             initialized = true
+            collection_changed = false
+            needs_refresh = false
+            needs_display_check = false
             refresh_switcher()
             check_display_source()
         end
     elseif event == obs.OBS_FRONTEND_EVENT_SCENE_CHANGED then
         if initialized then
+            last_scene_refresh_ms = now_ms()
+            collection_changed = false
+            needs_refresh = false
+            needs_display_check = false
             refresh_switcher()
             check_display_source()
+        end
+    elseif event == obs.OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED then
+        if initialized then
+            handle_scene_identity_change()
+        end
+    elseif event == obs.OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED then
+        local now = now_ms()
+        if now - last_scene_refresh_ms > SCENE_EVENT_DEBOUNCE_MS then
+            collection_changed = true
+            collection_changed_at = now
         end
     elseif event == obs.OBS_FRONTEND_EVENT_EXIT then
         if scene_change_connected and scene_change_callback then
@@ -716,13 +890,28 @@ function script_tick(seconds)
     end
     if not initialized then
         initialized = true
+        collection_changed = false
+        needs_refresh = false
+        needs_display_check = false
         refresh_switcher()
         check_display_source()
         return
     end
-    if needs_refresh then
+    if collection_changed then
+        if now_ms() - collection_changed_at >= SCENE_EVENT_DEBOUNCE_MS then
+            collection_changed = false
+            needs_refresh = false
+            needs_display_check = false
+            refresh_switcher()
+            check_display_source()
+        end
+    elseif needs_refresh then
         needs_refresh = false
         refresh_switcher()
+        if needs_display_check then
+            needs_display_check = false
+            check_display_source()
+        end
     end
     if not active and not game_item then return end
     local current_hwnd = user32.GetForegroundWindow()
@@ -792,8 +981,24 @@ function script_save(settings)
     obs.obs_data_set_string(settings, "scene_blacklist", scene_blacklist_str_val)
 end
 
+detach_managed_sources = function()
+    cancel_display_check()
+    disconnect_signals_switcher()
+    disconnect_scene_signals()
+    clear_window_sources_data()
+    release_sceneitem(game_item)
+    release_sceneitem(display_item)
+    active = false
+    resetting = false
+    blacklist_active = false
+    is_captured = false
+    game_item = nil
+    display_item = nil
+end
+
 function script_update(settings)
     if not settings then return end
+    local was_switcher_enabled = switcher_enabled
     local new_game_name = obs.obs_data_get_string(settings, "game_source") or ""
     local new_display_name = obs.obs_data_get_string(settings, "display_source") or ""
     local new_window_sources = obs.obs_data_get_string(settings, "window_sources") or ""
@@ -802,6 +1007,9 @@ function script_update(settings)
     local new_switcher = obs.obs_data_get_bool(settings, "switcher_enabled")
     local new_stretch = obs.obs_data_get_bool(settings, "stretch_enabled")
     local new_display_check = obs.obs_data_get_bool(settings, "display_check_enabled")
+    local current_scene_name = get_current_scene_name() or current_scene_name_cache
+    local current_scene_was_blacklisted = scene_blacklist[current_scene_name] == true
+    local current_scene_blacklist_changed = false
     local needs_heavy_reinit = false
     if new_game_name ~= game_source_name then
         game_source_name = new_game_name
@@ -822,6 +1030,7 @@ function script_update(settings)
     if new_scene_blacklist_str ~= scene_blacklist_str_val then
         update_scene_blacklist(new_scene_blacklist_str)
         needs_heavy_reinit = true
+        current_scene_blacklist_changed = current_scene_was_blacklisted ~= (scene_blacklist[current_scene_name] == true)
     end
     if new_switcher ~= switcher_enabled then
         switcher_enabled = new_switcher
@@ -834,8 +1043,13 @@ function script_update(settings)
     if new_display_check ~= display_check_enabled then
         display_check_enabled = new_display_check
     end
-    if needs_heavy_reinit and initialized then
+    local switched_off = was_switcher_enabled and not switcher_enabled
+    local switched_on = (not was_switcher_enabled) and switcher_enabled
+    if initialized and (switched_off or needs_heavy_reinit) then
         refresh_switcher()
+        if switcher_enabled and (switched_on or current_scene_blacklist_changed) then
+            check_display_source()
+        end
     end
 end
 
@@ -846,9 +1060,12 @@ function script_defaults(settings)
 end
 
 function script_unload()
-    active = false
-    game_item = nil
-    display_item = nil
+    if scene_change_connected and scene_change_callback then
+        pcall(obs.obs_frontend_remove_event_callback, scene_change_callback)
+        scene_change_connected = false
+        scene_change_callback = nil
+    end
+    detach_managed_sources()
     if default_loc then pcall(obs.obs_data_release, default_loc); default_loc = nil end
     if current_loc then pcall(obs.obs_data_release, current_loc); current_loc = nil end
 end
