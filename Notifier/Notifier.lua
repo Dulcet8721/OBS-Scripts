@@ -41,7 +41,8 @@ local CONFIG = {
     scale = 100,
     position = "top_right",
     duration = 3.0,
-    sound_file = ""
+    sound_file = "",
+    sound_volume = 100
 }
 
 local STATE = {
@@ -52,6 +53,7 @@ local STATE = {
     pending = {},
     alert_queue = {},
     active_alert = nil,
+    sound_deadline = 0,
     sound_files = {},
     sound_cache = nil,
     event_callback = nil,
@@ -70,6 +72,9 @@ local STATE = {
     meta_text = "",
     lang_is_ru = false,
     fonts_need_refresh = false,
+    active_scale = nil,
+    active_show_meta = nil,
+    active_visual = nil,
     backbuffer_dc = nil,
     backbuffer_bitmap = nil,
     backbuffer_prev = nil,
@@ -136,6 +141,7 @@ ffi.cdef[[
     HWND CreateWindowExA(DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, void*, HINSTANCE, void*);
     BOOL DestroyWindow(HWND);
     BOOL ShowWindow(HWND, int);
+    BOOL ShowWindowAsync(HWND, int);
     BOOL SetLayeredWindowAttributes(HWND, COLORREF, BYTE, DWORD);
     BOOL SetWindowPos(HWND, HWND, int, int, int, int, UINT);
     LRESULT DefWindowProcA(HWND, UINT, WPARAM, LPARAM);
@@ -198,6 +204,7 @@ local WIN = {
     SW_HIDE = 0,
     SW_SHOWNOACTIVATE = 4,
     SWP_NOACTIVATE = 0x0010,
+    SWP_ASYNCWINDOWPOS = 0x4000,
     LWA_ALPHA = 0x00000002,
     SM_CXSCREEN = 0,
     SM_CYSCREEN = 1,
@@ -925,7 +932,9 @@ local function paint_popup()
         user32.ReleaseDC(STATE.popup_hwnd, hdc)
         return
     end
-    local s = CONFIG.scale / 100.0
+    local draw_scale = STATE.active_scale
+    if draw_scale == nil then draw_scale = CONFIG.scale end
+    local s = draw_scale / 100.0
     local stripe = math.floor(STRIPE_PX * s)
     local ok = pcall(function()
         local bg = gdi32.CreateSolidBrush(WIN.BG_COLOR)
@@ -968,7 +977,9 @@ local function paint_popup()
         gdi32.SelectObject(mdc, STATE.meta_font)
         gdi32.SetTextColor(mdc, WIN.SUB_COLOR)
         local meta = STATE.meta_text or ""
-        if CONFIG.show_meta_line and meta ~= "" then
+        local show_meta = STATE.active_show_meta
+        if show_meta == nil then show_meta = CONFIG.show_meta_line end
+        if show_meta and meta ~= "" then
             local meta_rect = ffi.new("RECT", {text_left, math.floor(64 * s), text_right, h - math.floor(8 * s)})
             local tw2 = wide(meta)
             if tw2 then
@@ -1054,19 +1065,20 @@ local function ensure_notification_class()
     end
 end
 
-local function ensure_notification_window()
+local function ensure_notification_window(allow_create)
     if STATE.popup_hwnd and user32.IsWindow(STATE.popup_hwnd) then
         return STATE.popup_hwnd
     end
     if STATE.popup_hwnd then
         STATE.popup_hwnd = nil
     end
+    if allow_create ~= true then return nil end
     ensure_notification_class()
     local scale = CONFIG.scale / 100.0
     local x, y, w, h = position_xy(scale)
     local ex = WIN.WS_EX_TOPMOST + WIN.WS_EX_TOOLWINDOW + WIN.WS_EX_NOACTIVATE + WIN.WS_EX_LAYERED + WIN.WS_EX_TRANSPARENT
     STATE.popup_hwnd = user32.CreateWindowExA(ex, WND_CLASS_NAME, WND_TITLE_NAME, WIN.WS_POPUP, x, y, w, h, nil, nil, STATE.popup_hinstance, nil)
-    if STATE.popup_hwnd == nil or STATE.popup_hwnd == ffi.cast("HWND", 0) then 
+    if STATE.popup_hwnd == nil or STATE.popup_hwnd == ffi.cast("HWND", 0) then
         STATE.popup_hwnd = nil
         return nil
     end
@@ -1092,7 +1104,149 @@ local function read_whole_file(path)
     end
     kernel32.CloseHandle(h)
     if total ~= size then return nil end
-    return buf
+    return buf, size
+end
+
+local function wav_parse(raw, size)
+    if not raw or not size or size < 44 then return nil end
+    if raw[0] ~= 0x52 or raw[1] ~= 0x49 or raw[2] ~= 0x46 or raw[3] ~= 0x46 then return nil end
+    if raw[8] ~= 0x57 or raw[9] ~= 0x41 or raw[10] ~= 0x56 or raw[11] ~= 0x45 then return nil end
+    local function u16(off)
+        return raw[off] + raw[off + 1] * 256
+    end
+    local function u32(off)
+        return raw[off] + raw[off + 1] * 256 + raw[off + 2] * 65536 + raw[off + 3] * 16777216
+    end
+    local format, channels, sample_rate, avg_bytes, bits = nil, nil, nil, nil, nil
+    local data_off, data_len = nil, nil
+    local pos = 12
+    while pos + 8 <= size do
+        local id = ffi.string(raw + pos, 4)
+        local chunk_size = u32(pos + 4)
+        local body = pos + 8
+        if body + chunk_size > size then return nil end
+        if id == "fmt " and chunk_size >= 16 then
+            format = u16(body)
+            channels = u16(body + 2)
+            sample_rate = u32(body + 4)
+            avg_bytes = u32(body + 8)
+            bits = u16(body + 14)
+            if format == 0xFFFE and chunk_size >= 40 then
+                format = u16(body + 24)
+            end
+        elseif id == "data" then
+            data_off = body
+            data_len = chunk_size
+            break
+        end
+        pos = body + chunk_size + (chunk_size % 2)
+    end
+    if not format or not channels or not bits then return nil end
+    if data_off == nil or data_len == nil or data_len == 0 then return nil end
+    return {
+        format = format,
+        channels = channels,
+        sample_rate = sample_rate,
+        avg_bytes = avg_bytes,
+        bits = bits,
+        data_off = data_off,
+        data_len = data_len
+    }
+end
+
+local function wav_duration_seconds(raw, size)
+    local info = wav_parse(raw, size)
+    if not info then return nil end
+    local byte_rate = info.avg_bytes
+    if not byte_rate or byte_rate <= 0 then
+        local bytes = math.floor(info.bits / 8)
+        if bytes < 1 or not info.sample_rate or info.sample_rate <= 0 then return nil end
+        byte_rate = info.sample_rate * info.channels * bytes
+    end
+    if byte_rate <= 0 then return nil end
+    local duration = info.data_len / byte_rate
+    if duration <= 0 or duration > 86400 then return nil end
+    return duration
+end
+
+local function wav_apply_volume(raw, size, percent)
+    if not raw or not size or size < 44 then return nil end
+    local pct = tonumber(percent) or 100
+    if pct == 100 then return raw end
+    local info = wav_parse(raw, size)
+    if not info then return nil end
+    local format = info.format
+    local channels = info.channels
+    local bits = info.bits
+    local data_off = info.data_off
+    local data_len = info.data_len
+    if channels < 1 then return nil end
+    if bits % 8 ~= 0 then return nil end
+    local bytes = math.floor(bits / 8)
+    if bytes < 1 then return nil end
+    local frame = channels * bytes
+    if frame < 1 then return nil end
+    data_len = data_len - (data_len % frame)
+    if data_len == 0 then return nil end
+    if not ((format == 1 and (bytes == 1 or bytes == 2 or bytes == 3 or bytes == 4))
+        or (format == 3 and (bytes == 4 or bytes == 8))) then
+        return nil
+    end
+    local gain = pct / 100.0
+    local out = ffi.new("unsigned char[?]", size)
+    ffi.copy(out, raw, size)
+    local base = out + data_off
+    if format == 1 then
+        if bytes == 1 then
+            local p = ffi.cast("uint8_t*", base)
+            for i = 0, data_len - 1 do
+                local v = math.floor((p[i] - 128) * gain + 128 + 0.5)
+                if v < 0 then v = 0 elseif v > 255 then v = 255 end
+                p[i] = v
+            end
+        elseif bytes == 2 then
+            local p = ffi.cast("int16_t*", base)
+            for i = 0, data_len / 2 - 1 do
+                local v = math.floor(p[i] * gain + 0.5)
+                if v > 32767 then v = 32767 elseif v < -32768 then v = -32768 end
+                p[i] = v
+            end
+        elseif bytes == 3 then
+            for i = 0, data_len / 3 - 1 do
+                local off = data_off + i * 3
+                local v = out[off] + out[off + 1] * 256 + out[off + 2] * 65536
+                if v >= 8388608 then v = v - 16777216 end
+                v = math.floor(v * gain + 0.5)
+                if v > 8388607 then v = 8388607 elseif v < -8388608 then v = -8388608 end
+                if v < 0 then v = v + 16777216 end
+                out[off] = v % 256
+                out[off + 1] = math.floor(v / 256) % 256
+                out[off + 2] = math.floor(v / 65536) % 256
+            end
+        else
+            local p = ffi.cast("int32_t*", base)
+            for i = 0, data_len / 4 - 1 do
+                local v = math.floor(p[i] * gain + 0.5)
+                if v > 2147483647 then v = 2147483647 elseif v < -2147483648 then v = -2147483648 end
+                p[i] = v
+            end
+        end
+    elseif bytes == 4 then
+        local p = ffi.cast("float*", base)
+        for i = 0, data_len / 4 - 1 do
+            local v = p[i] * gain
+            if v > 1 then v = 1 elseif v < -1 then v = -1 end
+            p[i] = v
+        end
+    else
+        local p = ffi.cast("double*", base)
+        for i = 0, data_len / 8 - 1 do
+            local v = p[i] * gain
+            if v > 1 then v = 1 elseif v < -1 then v = -1 end
+            p[i] = v
+        end
+    end
+    return out
 end
 
 local function clear_sound_cache(stop)
@@ -1108,22 +1262,36 @@ local function ensure_sound_cache()
     local dir = (script_path():match("(.*[/\\])") or "") .. "notification sounds\\"
     local full = dir .. CONFIG.sound_file
     local cache = STATE.sound_cache
-    if cache and cache.path == full then return cache end
+    if cache and cache.path == full then
+        if cache.volume == CONFIG.sound_volume then return cache end
+        if winmm then pcall(winmm.PlaySoundW, nil, nil, 0) end
+        local scaled = wav_apply_volume(cache.raw, cache.size, CONFIG.sound_volume)
+        cache.data = scaled or cache.raw
+        cache.volume = CONFIG.sound_volume
+        return cache
+    end
     if cache then clear_sound_cache(true) end
-    local data = read_whole_file(full)
-    if not data then return nil end
-    STATE.sound_cache = { path = full, data = data }
+    local raw, size = read_whole_file(full)
+    if not raw then return nil end
+    local scaled = wav_apply_volume(raw, size, CONFIG.sound_volume)
+    STATE.sound_cache = {path = full, raw = raw, size = size, data = scaled or raw, volume = CONFIG.sound_volume, duration = wav_duration_seconds(raw, size)}
     return STATE.sound_cache
 end
 
 local function play_alert()
+    STATE.sound_deadline = 0
     if not CONFIG.sound_enabled then return end
     if winmm == nil then return end
     local cache = ensure_sound_cache()
     if not cache then return end
+    local played = false
     pcall(function()
-        winmm.PlaySoundW(ffi.cast("LPCWSTR", cache.data), nil, WIN.SND_MEMORY + WIN.SND_ASYNC + WIN.SND_NODEFAULT)
+        played = winmm.PlaySoundW(ffi.cast("LPCWSTR", cache.data), nil, WIN.SND_MEMORY + WIN.SND_ASYNC + WIN.SND_NODEFAULT) ~= 0
     end)
+    if not played then return end
+    local duration = cache.duration
+    if not duration or duration <= 0 then duration = CONFIG.duration end
+    STATE.sound_deadline = timestamp_ms() + duration * 1000
 end
 
 local function enqueue_alert(title, body, meta)
@@ -1144,24 +1312,33 @@ local function advance_queue()
     STATE.meta_text = item.meta or ""
     STATE.alpha_value = 0
     STATE.alpha_ramp = 1
-    STATE.popup_deadline = timestamp_ms() + CONFIG.duration * 1000
-    STATE.active_alert = { started = timestamp_ms() }
-    if not CONFIG.visual_enabled then
-        play_alert()
+    STATE.active_visual = CONFIG.visual_enabled
+    STATE.active_alert = { visual_done = not STATE.active_visual }
+    if not STATE.active_visual then
+        pcall(play_alert)
         return
     end
+    if STATE.fonts_need_refresh then
+        local refreshed = pcall(refresh_fonts)
+        if refreshed then STATE.fonts_need_refresh = false end
+    end
+    STATE.active_scale = CONFIG.scale
+    STATE.active_show_meta = CONFIG.show_meta_line
     local ok = pcall(function()
         if ensure_notification_window() == nil then return end
         local scale = CONFIG.scale / 100.0
         local x, y, w, h = position_xy(scale)
         local topmost = ffi.cast("HWND", ffi.cast("intptr_t", -1))
-        user32.SetWindowPos(STATE.popup_hwnd, topmost, x, y, w, h, WIN.SWP_NOACTIVATE)
-        user32.ShowWindow(STATE.popup_hwnd, WIN.SW_SHOWNOACTIVATE)
+        user32.SetWindowPos(STATE.popup_hwnd, topmost, x, y, w, h, WIN.SWP_NOACTIVATE + WIN.SWP_ASYNCWINDOWPOS)
+        user32.ShowWindowAsync(STATE.popup_hwnd, WIN.SW_SHOWNOACTIVATE)
         user32.SetLayeredWindowAttributes(STATE.popup_hwnd, 0, 0, WIN.LWA_ALPHA)
         paint_popup()
     end)
-    if not ok then return end
-    play_alert()
+    if not ok then STATE.active_alert.visual_done = true end
+    pcall(play_alert)
+    if not STATE.active_alert.visual_done then
+        STATE.popup_deadline = timestamp_ms() + CONFIG.duration * 1000
+    end
 end
 
 local function step_animation()
@@ -1170,14 +1347,20 @@ local function step_animation()
         advance_queue()
         return
     end
-    if not CONFIG.visual_enabled then
-        if timestamp_ms() - STATE.active_alert.started >= CONFIG.duration * 1000 then
+    local now = timestamp_ms()
+    if STATE.active_alert.visual_done then
+        if now >= STATE.sound_deadline then
             STATE.active_alert = nil
+            advance_queue()
         end
         return
     end
-    if STATE.popup_hwnd == nil then
-        STATE.active_alert = nil
+    if STATE.popup_hwnd == nil or not user32.IsWindow(STATE.popup_hwnd) then
+        STATE.active_alert.visual_done = true
+        if now >= STATE.sound_deadline then
+            STATE.active_alert = nil
+            advance_queue()
+        end
         return
     end
     if STATE.alpha_ramp > 0 then
@@ -1188,17 +1371,20 @@ local function step_animation()
             STATE.alpha_ramp = 0
         end
     elseif STATE.alpha_ramp == 0 then
-        if timestamp_ms() >= STATE.popup_deadline then
+        if now >= STATE.popup_deadline then
             STATE.alpha_ramp = -1
         end
     else
         STATE.alpha_value = math.max(STATE.alpha_value - ALPHA_STEP, 0)
         if STATE.alpha_value <= 0 then
             apply_alpha(0)
-            user32.ShowWindow(STATE.popup_hwnd, WIN.SW_HIDE)
+            user32.ShowWindowAsync(STATE.popup_hwnd, WIN.SW_HIDE)
             STATE.alpha_ramp = 0
-            STATE.active_alert = nil
-            advance_queue()
+            STATE.active_alert.visual_done = true
+            if now >= STATE.sound_deadline then
+                STATE.active_alert = nil
+                advance_queue()
+            end
             return
         end
         apply_alpha(STATE.alpha_value)
@@ -1244,7 +1430,7 @@ local function meta_for_final(pending, final_path)
 end
 
 local function enqueue_pending(title, path, media_type, nominal)
-    STATE.pending[path] = { title = title, media_type = media_type, nominal = nominal }
+    STATE.pending[path] = {title = title, media_type = media_type, nominal = nominal}
 end
 
 local function pending_moved_target(ev)
@@ -1370,6 +1556,12 @@ local function read_settings(settings)
     end
     CONFIG.duration = obs.obs_data_get_double(settings, "duration")
     CONFIG.sound_file = obs.obs_data_get_string(settings, "sound_file")
+    local volume = obs.obs_data_get_double(settings, "sound_volume")
+    if volume == 0 then volume = obs.obs_data_get_int(settings, "sound_volume") end
+    if volume == 0 then volume = 100 end
+    CONFIG.sound_volume = math.floor(volume / 10 + 0.5) * 10
+    if CONFIG.sound_volume < 50 then CONFIG.sound_volume = 50 end
+    if CONFIG.sound_volume > 300 then CONFIG.sound_volume = 300 end
     if CONFIG.sound_file ~= "" then
         local found = false
         for _, f in ipairs(STATE.sound_files) do
@@ -1409,6 +1601,7 @@ function script_defaults(settings)
     obs.obs_data_set_default_string(settings, "position", "top_right")
     obs.obs_data_set_default_double(settings, "duration", 3.0)
     obs.obs_data_set_default_string(settings, "sound_file", "")
+    obs.obs_data_set_default_double(settings, "sound_volume", 100.0)
 end
 
 function script_properties()
@@ -1436,6 +1629,7 @@ function script_properties()
             obs.obs_property_list_add_string(snd, f, f)
         end
     end
+    obs.obs_properties_add_float_slider(snd_group, "sound_volume", getString("SoundVolume"), 50, 300, 10)
     obs.obs_properties_add_group(props, "group_sound", getString("GroupSound"), obs.OBS_GROUP_NORMAL, snd_group)
     obs.obs_properties_add_button(props, "test_btn", getString("TestButton"), preview_alert)
     return props
@@ -1455,7 +1649,7 @@ function script_load(settings)
             user32.DestroyWindow(orphan)
         end
     end)
-    ensure_notification_window()
+    ensure_notification_window(true)
     STATE.fonts_need_refresh = false
     STATE.event_callback = function(event) pcall(on_frontend_event, event) end
     obs.obs_frontend_add_event_callback(STATE.event_callback)
@@ -1464,10 +1658,14 @@ end
 
 function script_update(settings)
     STATE.sound_files = list_sound_files()
+    local old_scale = CONFIG.scale
     read_settings(settings)
-    pcall(ensure_sound_cache)
-    refresh_fonts()
-    STATE.fonts_need_refresh = false
+    if old_scale ~= CONFIG.scale then
+        STATE.fonts_need_refresh = true
+    end
+    if STATE.active_alert == nil then
+        pcall(ensure_notification_window, true)
+    end
 end
 
 function script_save(settings)
@@ -1478,6 +1676,7 @@ function script_save(settings)
     obs.obs_data_set_string(settings, "position", CONFIG.position)
     obs.obs_data_set_double(settings, "duration", CONFIG.duration)
     obs.obs_data_set_string(settings, "sound_file", CONFIG.sound_file)
+    obs.obs_data_set_double(settings, "sound_volume", CONFIG.sound_volume)
 end
 
 function script_tick(seconds)

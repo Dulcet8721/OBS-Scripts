@@ -12,6 +12,7 @@
   "GroupSound": "Sound notifications",
   "SoundEnabled": "Play notification sound",
   "SoundFile": "Sound file",
+  "SoundVolume": "Volume (%)",
   "NoSound": "No sound",
   "TestButton": "Test notification",
   "Replay": "Replay",
