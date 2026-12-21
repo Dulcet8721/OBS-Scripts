@@ -16,6 +16,7 @@ ffi.cdef[[
     typedef unsigned short wchar_t;
     int DwmSetWindowAttribute(HWND hwnd, DWORD dwAttribute, void* pvAttribute, DWORD cbAttribute);
     BOOL EnumWindows(void* lpEnumFunc, LPARAM lParam);
+    BOOL IsWindow(HWND hWnd);
     BOOL IsWindowVisible(HWND hWnd);
     BOOL IsIconic(HWND hWnd);
     BOOL ShowWindow(HWND hWnd, int nCmdShow);
@@ -44,6 +45,8 @@ local VK_RETURN = 0x0D
 local KEYEVENTF_KEYUP = 0x0002
 local WM_CLOSE = 0x0010
 local CP_UTF8 = 65001
+local DWMWA_CLOAK = 13
+local UNCLOAK_DELAY_MS = 20
 local SCRIPTS_TITLES_KEY = "ScriptsWindowTitles"
 local SCRIPTS_TITLES_FALLBACK = "Scripts"
 local NULL_HWND = ffi.cast("HWND", 0)
@@ -52,9 +55,15 @@ local default_loc = nil
 local current_loc = nil
 local script_window_enabled = false
 local script_ui_hotkey_id = obs.OBS_INVALID_HOTKEY_ID
+local pending_uncloak_hwnd = nil
 
 local function is_valid_hwnd(h)
     return h ~= nil and h ~= NULL_HWND
+end
+
+local function set_window_cloaked(hwnd, cloaked)
+    local value = ffi.new("BOOL[1]", cloaked and 1 or 0)
+    dwmapi.DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, value, ffi.sizeof("BOOL"))
 end
 
 local function get_window_title_utf8(hwnd)
@@ -155,13 +164,32 @@ local function find_obs_window()
     return hwnd
 end
 
+local function finish_uncloak()
+    obs.timer_remove(finish_uncloak)
+    local hwnd = pending_uncloak_hwnd
+    pending_uncloak_hwnd = nil
+    if is_valid_hwnd(hwnd) and user32.IsWindow(hwnd) ~= 0 then
+        set_window_cloaked(hwnd, false)
+    end
+end
+
+local function cancel_pending_uncloak()
+    if pending_uncloak_hwnd == nil then return end
+    pcall(obs.timer_remove, finish_uncloak)
+    local hwnd = pending_uncloak_hwnd
+    pending_uncloak_hwnd = nil
+    if is_valid_hwnd(hwnd) and user32.IsWindow(hwnd) ~= 0 then
+        set_window_cloaked(hwnd, false)
+    end
+end
+
 local function restore_obs_window(hwnd)
-    local cloak = ffi.new("BOOL[1]", 1)
-    dwmapi.DwmSetWindowAttribute(hwnd, 13, cloak, ffi.sizeof("BOOL"))
+    cancel_pending_uncloak()
+    set_window_cloaked(hwnd, true)
     user32.ShowWindow(hwnd, SW_RESTORE)
     user32.ShowWindow(hwnd, SW_MINIMIZE)
-    cloak[0] = 0
-    dwmapi.DwmSetWindowAttribute(hwnd, 13, cloak, ffi.sizeof("BOOL"))
+    pending_uncloak_hwnd = hwnd
+    obs.timer_add(finish_uncloak, UNCLOAK_DELAY_MS)
 end
 
 local function find_scripts_window(obs_hwnd)
@@ -271,6 +299,7 @@ function script_defaults(settings)
 end
 
 function script_unload()
+    cancel_pending_uncloak()
     if default_loc then pcall(obs.obs_data_release, default_loc); default_loc = nil end
     if current_loc then pcall(obs.obs_data_release, current_loc); current_loc = nil end
 end
