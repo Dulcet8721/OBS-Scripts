@@ -1,5 +1,10 @@
 # OBS-Scripts
 
+![Platform](https://img.shields.io/badge/platform-Windows-0078D6?logo=windows&logoColor=white)
+[![Latest release](https://img.shields.io/github/v/release/Dulcet8721/OBS-Scripts?label=release&logo=github)](https://github.com/Dulcet8721/OBS-Scripts/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Dulcet8721/OBS-Scripts/total?label=downloads&logo=github)](https://github.com/Dulcet8721/OBS-Scripts/releases)
+[![Documentation](https://img.shields.io/badge/docs-GitHub%20Wiki-181717?logo=github&logoColor=white)](../../wiki)  
+
 Это набор Lua-скриптов для OBS Studio: сохранение частичных повторов, автоматическая сортировка файлов, визуальные и звуковые уведомления, сжатие видеофайлов через внешний FFmpeg, управление источниками, переключение видимости OBS по горячей клавише.
 
 Все скрипты могут работать независимо, но некоторые вместе имеют интеграцию и образуют единую систему.
