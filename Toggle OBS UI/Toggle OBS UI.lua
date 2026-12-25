@@ -46,7 +46,7 @@ local KEYEVENTF_KEYUP = 0x0002
 local WM_CLOSE = 0x0010
 local CP_UTF8 = 65001
 local DWMWA_CLOAK = 13
-local UNCLOAK_DELAY_MS = 20
+local UNCLOAK_DELAY_MS = 50
 local SCRIPTS_TITLES_KEY = "ScriptsWindowTitles"
 local SCRIPTS_TITLES_FALLBACK = "Scripts"
 local NULL_HWND = ffi.cast("HWND", 0)
@@ -56,6 +56,7 @@ local current_loc = nil
 local script_window_enabled = false
 local script_ui_hotkey_id = obs.OBS_INVALID_HOTKEY_ID
 local pending_uncloak_hwnd = nil
+local pending_open_scripts = false
 
 local function is_valid_hwnd(h)
     return h ~= nil and h ~= NULL_HWND
@@ -164,16 +165,25 @@ local function find_obs_window()
     return hwnd
 end
 
+local open_scripts_menu
+
 local function finish_uncloak()
     obs.timer_remove(finish_uncloak)
     local hwnd = pending_uncloak_hwnd
+    local open_scripts = pending_open_scripts
     pending_uncloak_hwnd = nil
+    pending_open_scripts = false
     if is_valid_hwnd(hwnd) and user32.IsWindow(hwnd) ~= 0 then
         set_window_cloaked(hwnd, false)
+        user32.SetFocus(hwnd)
+        if open_scripts and script_window_enabled then
+            open_scripts_menu()
+        end
     end
 end
 
 local function cancel_pending_uncloak()
+    pending_open_scripts = false
     if pending_uncloak_hwnd == nil then return end
     pcall(obs.timer_remove, finish_uncloak)
     local hwnd = pending_uncloak_hwnd
@@ -183,12 +193,13 @@ local function cancel_pending_uncloak()
     end
 end
 
-local function restore_obs_window(hwnd)
+local function restore_obs_window(hwnd, open_scripts)
     cancel_pending_uncloak()
     set_window_cloaked(hwnd, true)
     user32.ShowWindow(hwnd, SW_RESTORE)
     user32.ShowWindow(hwnd, SW_MINIMIZE)
     pending_uncloak_hwnd = hwnd
+    pending_open_scripts = open_scripts == true
     obs.timer_add(finish_uncloak, UNCLOAK_DELAY_MS)
 end
 
@@ -225,7 +236,7 @@ local function press_key(vk)
     user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
 end
 
-local function open_scripts_menu()
+open_scripts_menu = function()
     local down_presses = 5
     user32.keybd_event(VK_MENU, 0, 0, 0)
     user32.keybd_event(VK_T, 0, 0, 0)
@@ -255,11 +266,7 @@ local function toggle_obs_ui(pressed)
         if is_valid_hwnd(scripts_hwnd) then
             user32.PostMessageA(scripts_hwnd, WM_CLOSE, 0, 0)
         end
-        restore_obs_window(obs_hwnd)
-        user32.SetFocus(obs_hwnd)
-        if script_window_enabled then
-            open_scripts_menu()
-        end
+        restore_obs_window(obs_hwnd, script_window_enabled)
     end
 end
 
