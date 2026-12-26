@@ -21,6 +21,10 @@ ffi.cdef[[
     BOOL IsIconic(HWND hWnd);
     BOOL ShowWindow(HWND hWnd, int nCmdShow);
     BOOL SetFocus(HWND hWnd);
+    BOOL SetForegroundWindow(HWND hWnd);
+    BOOL BringWindowToTop(HWND hWnd);
+    BOOL AttachThreadInput(DWORD idAttach, DWORD idAttachTo, BOOL fAttach);
+    DWORD GetCurrentThreadId(void);
     BOOL PostMessageA(HWND hWnd, UINT Msg, intptr_t wParam, intptr_t lParam);
     int GetWindowTextW(HWND hWnd, wchar_t* lpString, int nMaxCount);
     int GetClassNameW(HWND hWnd, wchar_t* lpClassName, int nMaxCount);
@@ -51,12 +55,17 @@ local SCRIPTS_TITLES_KEY = "ScriptsWindowTitles"
 local SCRIPTS_TITLES_FALLBACK = "Scripts"
 local NULL_HWND = ffi.cast("HWND", 0)
 local LOCALE_BASENAME = "Toggle OBS UI"
+local WM_APP = 0x8000
+local QT_TRAY_NOTIFY_MESSAGE = WM_APP + 101
+local NIN_SELECT = 0x0400
+local QT_TRAY_WINDOW_TITLE = "QTrayIconMessageWindow"
 local default_loc = nil
 local current_loc = nil
 local script_window_enabled = false
 local script_ui_hotkey_id = obs.OBS_INVALID_HOTKEY_ID
 local pending_uncloak_hwnd = nil
 local pending_open_scripts = false
+local pending_uncloak_stage = 0
 
 local function is_valid_hwnd(h)
     return h ~= nil and h ~= NULL_HWND
@@ -65,6 +74,26 @@ end
 local function set_window_cloaked(hwnd, cloaked)
     local value = ffi.new("BOOL[1]", cloaked and 1 or 0)
     dwmapi.DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, value, ffi.sizeof("BOOL"))
+end
+
+local function focus_obs_window(hwnd)
+    local fg = user32.GetForegroundWindow()
+    local fg_thread = 0
+    local cur_thread = kernel32.GetCurrentThreadId()
+    if is_valid_hwnd(fg) and fg ~= hwnd then
+        local fg_pid = ffi.new("DWORD[1]")
+        fg_thread = user32.GetWindowThreadProcessId(fg, fg_pid)
+    end
+    local attached = false
+    if fg_thread ~= 0 and fg_thread ~= cur_thread then
+        attached = user32.AttachThreadInput(fg_thread, cur_thread, 1) ~= 0
+    end
+    user32.BringWindowToTop(hwnd)
+    user32.SetForegroundWindow(hwnd)
+    user32.SetFocus(hwnd)
+    if attached then
+        user32.AttachThreadInput(fg_thread, cur_thread, 0)
+    end
 end
 
 local function get_window_title_utf8(hwnd)
@@ -165,25 +194,58 @@ local function find_obs_window()
     return hwnd
 end
 
+local function find_tray_window()
+    local found = ffi.new("HWND[1]", nil)
+    local callback = ffi.cast("BOOL(__stdcall*)(HWND, LPARAM)", function(hwnd, lparam)
+        local pid = ffi.new("DWORD[1]")
+        user32.GetWindowThreadProcessId(hwnd, pid)
+        if pid[0] ~= MY_PID then return true end
+        if get_window_title_utf8(hwnd) == QT_TRAY_WINDOW_TITLE then
+            found[0] = hwnd
+            return false
+        end
+        return true
+    end)
+    user32.EnumWindows(callback, nil)
+    pcall(function() callback:free() end)
+    local hwnd = found[0]
+    if not is_valid_hwnd(hwnd) then return nil end
+    return hwnd
+end
+
 local open_scripts_menu
 
 local function finish_uncloak()
     obs.timer_remove(finish_uncloak)
     local hwnd = pending_uncloak_hwnd
+    if not is_valid_hwnd(hwnd) or user32.IsWindow(hwnd) == 0 then
+        pending_uncloak_hwnd = nil
+        pending_open_scripts = false
+        pending_uncloak_stage = 0
+        return
+    end
+    if pending_uncloak_stage == 0
+        and user32.IsWindowVisible(hwnd) ~= 0
+        and user32.IsIconic(hwnd) ~= 0 then
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        pending_uncloak_stage = 1
+        obs.timer_add(finish_uncloak, UNCLOAK_DELAY_MS)
+        return
+    end
     local open_scripts = pending_open_scripts
     pending_uncloak_hwnd = nil
     pending_open_scripts = false
-    if is_valid_hwnd(hwnd) and user32.IsWindow(hwnd) ~= 0 then
-        set_window_cloaked(hwnd, false)
-        user32.SetFocus(hwnd)
-        if open_scripts and script_window_enabled then
-            open_scripts_menu()
-        end
+    pending_uncloak_stage = 0
+    set_window_cloaked(hwnd, false)
+    focus_obs_window(hwnd)
+    if open_scripts and script_window_enabled then
+        open_scripts_menu()
     end
 end
 
 local function cancel_pending_uncloak()
     pending_open_scripts = false
+    pending_uncloak_stage = 0
     if pending_uncloak_hwnd == nil then return end
     pcall(obs.timer_remove, finish_uncloak)
     local hwnd = pending_uncloak_hwnd
@@ -196,10 +258,20 @@ end
 local function restore_obs_window(hwnd, open_scripts)
     cancel_pending_uncloak()
     set_window_cloaked(hwnd, true)
-    user32.ShowWindow(hwnd, SW_RESTORE)
-    user32.ShowWindow(hwnd, SW_MINIMIZE)
     pending_uncloak_hwnd = hwnd
     pending_open_scripts = open_scripts == true
+    pending_uncloak_stage = 0
+    if user32.IsWindowVisible(hwnd) == 0 then
+        local tray_hwnd = find_tray_window()
+        if is_valid_hwnd(tray_hwnd) then
+            user32.PostMessageA(tray_hwnd, QT_TRAY_NOTIFY_MESSAGE, 0, NIN_SELECT)
+        else
+            user32.ShowWindow(hwnd, SW_RESTORE)
+            user32.ShowWindow(hwnd, SW_MINIMIZE)
+        end
+    else
+        user32.ShowWindow(hwnd, SW_RESTORE)
+    end
     obs.timer_add(finish_uncloak, UNCLOAK_DELAY_MS)
 end
 
