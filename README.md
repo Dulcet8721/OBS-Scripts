@@ -13,6 +13,22 @@
 
 ## Скрипты
 
+### 🎬 Better Partial Replay
+
+**Возможности:**
+- Три горячие клавиши сохраняют частичные повторы, четвёртая — основной повтор. Штатная клавиша OBS работает отдельно.
+- Скрипт пишет выбранный отрезок из памяти без дочерних буферов, перекодирования и внешнего FFmpeg. Только частичные повторы получают суффикс `_30s`, `_60s` и т. п.
+- Поддерживаются FLV, MKV, MPEG-TS, HLS, а также обычные, гибридные и фрагментированные MP4 и MOV. Для HLS храните плейлист `.m3u8` и одноимённый файл `.ts` вместе.
+- Защита от наложения обрезает уже сохранённое начало по ближайшему предыдущему ключевому кадру. Если в начале есть уникальные кадры, весь отрезок сохраняется целиком.
+- При выключении скрипт завершает уже начатые сохранения в фоне и освобождает память. Основной буфер OBS продолжает работать.
+- Интеграция с [Smart File Organizer](../../wiki/Smart-File-Organizer) и [Notifier](../../wiki/Notifier) через общую память.
+
+[Подробное описание Better Partial Replay →](../../wiki/Better-Partial-Replay)
+
+**Переход с устаревших скриптов.** [Partial Replay](../../wiki/Partial-Replay) и [Trim Replay](../../wiki/Trim-Replay) перенесены в архив вики. Перед установкой Better Partial Replay выгрузите прежние скрипты, сохраните свои настройки длительности и назначьте горячие клавиши заново.
+
+---
+
 ### 💾 External FFmpeg Compress
 
 **Возможности:**
@@ -30,21 +46,9 @@
 **Возможности:**
 - Визуальные и звуковые уведомления сигнализирующие о сохранении файлов OBS.
 - Настройка масштаба, позиции, длительности, звука и громкости уведомлений.
-- Интеграция с [Partial Replay](../../wiki/Partial-Replay), [Trim Replay](../../wiki/Trim-Replay), [Smart File Organizer](../../wiki/Smart-File-Organizer) и [External FFmpeg Compress](../../wiki/External-FFmpeg-Compress).
+- Интеграция с [Better Partial Replay](../../wiki/Better-Partial-Replay), [Smart File Organizer](../../wiki/Smart-File-Organizer) и [External FFmpeg Compress](../../wiki/External-FFmpeg-Compress).
 
 [Подробное описание Notifier →](../../wiki/Notifier)
-
----
-
-### 🎬 Partial Replay
-
-**Возможности:**
-- Создаёт до трёх дополнительных буферов повтора с настраиваемой длиной.
-- Отдельные горячие клавиши для сохранения каждого буфера.
-- Сброс буферов после сохранения для предотвращения наложения.
-- Интеграция с [Smart File Organizer](../../wiki/Smart-File-Organizer) и [Notifier](../../wiki/Notifier).
-
-[Подробное описание Partial Replay →](../../wiki/Partial-Replay)
 
 ---
 
@@ -54,7 +58,7 @@
 - Автоматическое создание папок с именами игр.
 - Автоматическая сортировка файлов OBS по папкам.
 - Автоматическое разделение файла записи при смене фокуса с игры.
-- Интеграция с [Partial Replay](../../wiki/Partial-Replay), [Trim Replay](../../wiki/Trim-Replay) и [Notifier](../../wiki/Notifier).
+- Интеграция с [Better Partial Replay](../../wiki/Better-Partial-Replay) и [Notifier](../../wiki/Notifier).
 
 [Подробное описание Smart File Organizer →](../../wiki/Smart-File-Organizer)
 
@@ -82,29 +86,16 @@
 
 ---
 
-### 🎬 Trim Replay
-
-**Возможности:**
-- Позволяет сохранять клипы настраиваемой длины, которые являются частью основного буфера.
-- Отдельные горячие клавиши для сохранения клипов.
-- Обрезка файлов для предотвращения наложения.
-- Интеграция с [Smart File Organizer](../../wiki/Smart-File-Organizer) и [Notifier](../../wiki/Notifier).
-
-[Подробное описание Trim Replay →](../../wiki/Trim-Replay)
-
----
-
 ## Требования
 
 | Скрипт | Минимальная версия OBS | Платформа |
 | :--- | :--- | :--- |
+| Better Partial Replay | 33.0.0+ | Windows |
 | External FFmpeg Compress | 21.0.0+ | Windows |
 | Notifier | 29.0.0+ | Windows |
-| Partial Replay | 30.2.0+ | Windows |
 | Smart File Organizer | 30.2.0+ | Windows |
 | Source Switcher | 29.0.0+ | Windows |
 | Toggle OBS UI | 21.0.0+ | Windows |
-| Trim Replay | 33.0.0+ | Windows |
 
 ---
 
@@ -114,7 +105,7 @@
 2. Распакуйте архив в любую удобную папку.
 3. Откройте OBS Studio.
 4. В меню выберите **Сервис → Скрипты**.
-5. Нажмите **«+»** и выберите нужный `.lua`-скрипт.
+5. Нажмите **«+»** и выберите нужный `.lua`-скрипт (для Better Partial Replay файл `BPRHelper.dll` должен лежать рядом со скриптом).
 6. Прочитайте подробное описание скрипта и его настроек.
 7. Настройте скрипт как вам удобно и используйте.
 

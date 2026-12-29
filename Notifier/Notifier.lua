@@ -8,28 +8,13 @@ local SFO_MOVED_SLOT = 2048
 local SFO_MOVED_SLOTS = 128
 local SFO_MOVED_TOTAL = SFO_MOVED_HEADER + SFO_MOVED_SLOT * SFO_MOVED_SLOTS
 local SFO_MOVED_PAYLOAD_MAX = SFO_MOVED_SLOT - 12
-local PR_NOTIFY_NAME = "Local\\OBS_PR_Notify_v1"
-local PR_NOTIFY_HEADER = 8
-local PR_NOTIFY_SLOT = 1024
-local PR_NOTIFY_SLOTS = 128
-local PR_NOTIFY_TOTAL = PR_NOTIFY_HEADER + PR_NOTIFY_SLOT * PR_NOTIFY_SLOTS
-local PR_NOTIFY_PAYLOAD_MAX = PR_NOTIFY_SLOT - 8
-local TR_NOTIFY_NAME = "Local\\OBS_TR_Notify_v1"
-local TR_NOTIFY_HEADER = 8
-local TR_NOTIFY_SLOT = 1024
-local TR_NOTIFY_SLOTS = 128
-local TR_NOTIFY_TOTAL = TR_NOTIFY_HEADER + TR_NOTIFY_SLOT * TR_NOTIFY_SLOTS
-local TR_NOTIFY_PAYLOAD_MAX = TR_NOTIFY_SLOT - 8
+local BPR_NOTIFY_NAME = "Local\\OBS_BPR_Notify_v1"
 local EFC_NOTIFY_NAME = "Local\\OBS_EFC_Notify_v1"
-local EFC_NOTIFY_HEADER = 8
-local EFC_NOTIFY_SLOT = 1024
-local EFC_NOTIFY_SLOTS = 128
-local EFC_NOTIFY_TOTAL = EFC_NOTIFY_HEADER + EFC_NOTIFY_SLOT * EFC_NOTIFY_SLOTS
-local EFC_NOTIFY_PAYLOAD_MAX = EFC_NOTIFY_SLOT - 8
-local TR_STATUS_NAME = "Local\\OBS_TR_Status_v1"
-local TR_STATUS_SIZE = 16
-local PR_STATUS_NAME = "Local\\OBS_PR_Status_v1"
-local PR_STATUS_SIZE = 16
+local CLIP_NOTIFY_HEADER = 8
+local CLIP_NOTIFY_SLOT = 1024
+local CLIP_NOTIFY_SLOTS = 128
+local CLIP_NOTIFY_TOTAL = CLIP_NOTIFY_HEADER + CLIP_NOTIFY_SLOT * CLIP_NOTIFY_SLOTS
+local CLIP_NOTIFY_PAYLOAD_MAX = CLIP_NOTIFY_SLOT - 8
 local UTF8_CP = 65001
 local WND_CLASS_NAME = "NotifierAlertBox"
 local WND_TITLE_NAME = "NotifierAlert"
@@ -46,10 +31,6 @@ local CONFIG = {
 }
 
 local STATE = {
-    sfo_moved_rs = nil,
-    pr_notify_rs = nil,
-    tr_notify_rs = nil,
-    efc_notify_rs = nil,
     pending = {},
     alert_queue = {},
     active_alert = nil,
@@ -606,6 +587,16 @@ local function video_duration(path)
         return mp4_video_duration(path)
     elseif ext == "mkv" or ext == "webm" then
         return mkv_video_duration(path)
+    elseif ext == "m3u8" then
+        local buf, n = read_file_header(path, 262144)
+        if not buf then return nil end
+        local playlist = ffi.string(buf, n)
+        if not playlist:find("#EXT-X-ENDLIST", 1, true) then return nil end
+        local seconds = 0
+        for value in playlist:gmatch("#EXTINF:([%d%.]+)") do
+            seconds = seconds + (tonumber(value) or 0)
+        end
+        if seconds > 0 then return math.floor(seconds + 0.5) end
     end
     return nil
 end
@@ -647,7 +638,12 @@ local function build_meta(path, duration, resolution)
     if dur_text then
         parts[#parts + 1] = dur_text
     end
-    local size_text = format_size(file_size(path))
+    local bytes = file_size(path)
+    if path and path:sub(-5):lower() == ".m3u8" then
+        local media_size = file_size(path:sub(1, -6) .. ".ts")
+        if media_size then bytes = (bytes or 0) + media_size end
+    end
+    local size_text = format_size(bytes)
     if size_text then
         parts[#parts + 1] = size_text
     end
@@ -674,42 +670,9 @@ local function sfo_status_read()
     return {live = true, enabled = enabled == 1}
 end
 
-local function pr_is_processing()
-    local h = kernel32.OpenFileMappingW(0x0004, 0, bridge_wide(PR_STATUS_NAME))
-    if h == nil or h == ffi.cast("HANDLE", 0) then return false end
-    local v = kernel32.MapViewOfFile(h, 0x0004, 0, 0, PR_STATUS_SIZE)
-    if v == nil then
-        kernel32.CloseHandle(h)
-        return false
-    end
-    local hdr = ffi.cast("unsigned int*", v)
-    local version = tonumber(hdr[0])
-    local eff = tonumber(hdr[2])
-    kernel32.UnmapViewOfFile(v)
-    kernel32.CloseHandle(h)
-    return version == 1 and eff == 1
-end
-
-local function tr_is_processing()
-    local h = kernel32.OpenFileMappingW(0x0004, 0, bridge_wide(TR_STATUS_NAME))
-    if h == nil or h == ffi.cast("HANDLE", 0) then return false end
-    local v = kernel32.MapViewOfFile(h, 0x0004, 0, 0, TR_STATUS_SIZE)
-    if v == nil then
-        kernel32.CloseHandle(h)
-        return false
-    end
-    local hdr = ffi.cast("unsigned int*", v)
-    local version = tonumber(hdr[0])
-    local eff     = tonumber(hdr[2])
-    kernel32.UnmapViewOfFile(v)
-    kernel32.CloseHandle(h)
-    return version == 1 and eff == 1
-end
-
 local function sfo_moved_read_new()
     local h = kernel32.OpenFileMappingW(0x000F001F, 0, bridge_wide(SFO_MOVED_NAME))
     if h == nil or h == ffi.cast("HANDLE", 0) then
-        STATE.sfo_moved_rs = nil
         return {}
     end
     local v = kernel32.MapViewOfFile(h, 0x000F001F, 0, 0, SFO_MOVED_TOTAL)
@@ -720,14 +683,10 @@ local function sfo_moved_read_new()
     local hdr = ffi.cast("unsigned int*", v)
     local ws = tonumber(hdr[0]) or 0
     local events = {}
-    if STATE.sfo_moved_rs == nil then
-        STATE.sfo_moved_rs = ws
-    end
-    if STATE.sfo_moved_rs > ws then
-        STATE.sfo_moved_rs = ws
-    end
-    while STATE.sfo_moved_rs < ws do
-        local idx = STATE.sfo_moved_rs % SFO_MOVED_SLOTS
+    local rs = math.max(tonumber(hdr[1]), ws - SFO_MOVED_SLOTS)
+    if rs > ws then rs = ws end
+    while rs < ws do
+        local idx = rs % SFO_MOVED_SLOTS
         local slot = ffi.cast("unsigned char*", v) + SFO_MOVED_HEADER + idx * SFO_MOVED_SLOT
         local plen = tonumber(ffi.cast("unsigned int*", slot)[0])
         local ilen = tonumber(ffi.cast("unsigned int*", slot + 4)[0])
@@ -744,114 +703,60 @@ local function sfo_moved_read_new()
             end
             events[#events + 1] = {path = path, info = info, status = status}
         end
-        STATE.sfo_moved_rs = STATE.sfo_moved_rs + 1
+        rs = rs + 1
     end
+    hdr[1] = rs
     kernel32.UnmapViewOfFile(v)
     kernel32.CloseHandle(h)
     return events
 end
 
-local function pr_notify_read_new()
-    local h = kernel32.OpenFileMappingW(0x000F001F, 0, bridge_wide(PR_NOTIFY_NAME))
+local function read_clip_events(name)
+    local h = kernel32.OpenFileMappingW(0x000F001F, 0, bridge_wide(name))
     if h == nil or h == ffi.cast("HANDLE", 0) then
-        STATE.pr_notify_rs = nil
         return {}
     end
-    local v = kernel32.MapViewOfFile(h, 0x000F001F, 0, 0, PR_NOTIFY_TOTAL)
+    local v = kernel32.MapViewOfFile(h, 0x000F001F, 0, 0, CLIP_NOTIFY_TOTAL)
     if v == nil then
         kernel32.CloseHandle(h)
         return {}
     end
     local hdr = ffi.cast("unsigned int*", v)
     local ws = tonumber(hdr[0]) or 0
+    local rs = tonumber(hdr[1]) or 0
+    if rs > ws then
+        rs = ws
+        hdr[1] = rs
+    end
+    if ws - rs > CLIP_NOTIFY_SLOTS then
+        rs = ws - CLIP_NOTIFY_SLOTS
+        hdr[1] = rs
+    end
     local events = {}
-    if STATE.pr_notify_rs == nil then
-        STATE.pr_notify_rs = ws
-    end
-    if STATE.pr_notify_rs > ws then
-        STATE.pr_notify_rs = ws
-    end
-    while STATE.pr_notify_rs < ws do
-        local idx = STATE.pr_notify_rs % PR_NOTIFY_SLOTS
-        local slot = ffi.cast("unsigned char*", v) + PR_NOTIFY_HEADER + idx * PR_NOTIFY_SLOT
+    while rs < ws do
+        local idx = rs % CLIP_NOTIFY_SLOTS
+        local slot = ffi.cast("unsigned char*", v) + CLIP_NOTIFY_HEADER + idx * CLIP_NOTIFY_SLOT
         local dur = tonumber(ffi.cast("unsigned int*", slot)[0])
         local plen = tonumber(ffi.cast("unsigned int*", slot + 4)[0])
-        if plen > 0 and plen <= PR_NOTIFY_PAYLOAD_MAX then
-            local pbuf = ffi.new("char[?]", plen)
-            ffi.copy(pbuf, slot + 8, plen)
-            events[#events + 1] = {path = ffi.string(pbuf, plen), duration = dur}
-        end
-        STATE.pr_notify_rs = STATE.pr_notify_rs + 1
-    end
-    kernel32.UnmapViewOfFile(v)
-    kernel32.CloseHandle(h)
-    return events
-end
-
-local function tr_notify_read_new()
-    local h = kernel32.OpenFileMappingW(0x000F001F, 0, bridge_wide(TR_NOTIFY_NAME))
-    if h == nil or h == ffi.cast("HANDLE", 0) then
-        STATE.tr_notify_rs = nil
-        return {}
-    end
-    local v = kernel32.MapViewOfFile(h, 0x000F001F, 0, 0, TR_NOTIFY_TOTAL)
-    if v == nil then
-        kernel32.CloseHandle(h)
-        return {}
-    end
-    local hdr = ffi.cast("unsigned int*", v)
-    local ws = tonumber(hdr[0]) or 0
-    local events = {}
-    if STATE.tr_notify_rs == nil then STATE.tr_notify_rs = ws end
-    if STATE.tr_notify_rs > ws then STATE.tr_notify_rs = ws end
-    while STATE.tr_notify_rs < ws do
-        local idx = STATE.tr_notify_rs % TR_NOTIFY_SLOTS
-        local slot = ffi.cast("unsigned char*", v) + TR_NOTIFY_HEADER + idx * TR_NOTIFY_SLOT
-        local dur = tonumber(ffi.cast("unsigned int*", slot)[0])
-        local plen = tonumber(ffi.cast("unsigned int*", slot + 4)[0])
-        if plen > 0 and plen <= TR_NOTIFY_PAYLOAD_MAX then
+        if plen > 0 and plen <= CLIP_NOTIFY_PAYLOAD_MAX then
             local pbuf = ffi.new("char[?]", plen)
             ffi.copy(pbuf, slot + 8, plen)
             events[#events + 1] = { path = ffi.string(pbuf, plen), duration = dur }
         end
-        STATE.tr_notify_rs = STATE.tr_notify_rs + 1
+        rs = rs + 1
+        hdr[1] = rs
     end
     kernel32.UnmapViewOfFile(v)
     kernel32.CloseHandle(h)
     return events
 end
 
+local function bpr_notify_read_new()
+    return read_clip_events(BPR_NOTIFY_NAME)
+end
+
 local function efc_notify_read_new()
-    local h = kernel32.OpenFileMappingW(0x000F001F, 0, bridge_wide(EFC_NOTIFY_NAME))
-    if h == nil or h == ffi.cast("HANDLE", 0) then
-        STATE.efc_notify_rs = nil
-        return {}
-    end
-    local v = kernel32.MapViewOfFile(h, 0x000F001F, 0, 0, EFC_NOTIFY_TOTAL)
-    if v == nil then
-        kernel32.CloseHandle(h)
-        return {}
-    end
-    local hdr = ffi.cast("unsigned int*", v)
-    local ws = tonumber(hdr[0]) or 0
-    local events = {}
-    if STATE.efc_notify_rs == nil then STATE.efc_notify_rs = ws end
-    if STATE.efc_notify_rs > ws then STATE.efc_notify_rs = ws end
-    while STATE.efc_notify_rs < ws do
-        local idx = STATE.efc_notify_rs % EFC_NOTIFY_SLOTS
-        local slot = ffi.cast("unsigned char*", v) + EFC_NOTIFY_HEADER + idx * EFC_NOTIFY_SLOT
-        local dur = tonumber(ffi.cast("unsigned int*", slot)[0])
-        local plen = tonumber(ffi.cast("unsigned int*", slot + 4)[0])
-        if dur == 0 and plen > 0 and plen <= EFC_NOTIFY_PAYLOAD_MAX then
-            local pbuf = ffi.new("char[?]", plen)
-            ffi.copy(pbuf, slot + 8, plen)
-            events[#events + 1] = { path = ffi.string(pbuf, plen) }
-        end
-        STATE.efc_notify_rs = STATE.efc_notify_rs + 1
-    end
-    kernel32.UnmapViewOfFile(v)
-    kernel32.CloseHandle(h)
-    return events
+    return read_clip_events(EFC_NOTIFY_NAME)
 end
 
 local function list_sound_files()
@@ -1400,14 +1305,6 @@ local function title_for_partial(dur)
     return string.format(fmt, dur)
 end
 
-local function title_for_clip(dur)
-    if dur and dur > 0 then
-        local fmt = getString("ClipFormat")
-        return string.format(fmt, dur)
-    end
-    return title_for_replay()
-end
-
 local function body_saved_to(folder)
     local fmt = getString("SavedToFormat")
     return string.format(fmt, folder or "?")
@@ -1418,7 +1315,7 @@ local function meta_for_media(media_type, path, nominal)
         return build_meta(path, nil, image_resolution(path))
     elseif media_type == "replay" then
         return build_meta(path, video_duration(path) or replay_max_duration() or nominal, nil)
-    elseif media_type == "clip_tr" or media_type == "clip_pr" then
+    elseif media_type == "clip_bpr" then
         return build_meta(path, video_duration(path) or nominal, nil)
     end
     return build_meta(path, video_duration(path), nil)
@@ -1458,8 +1355,6 @@ end
 local function on_frontend_event(event)
     if STATE.exiting then return end
     if event == obs.OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED then
-        if pr_is_processing() then return end
-        if tr_is_processing() then return end
         local path = obs.obs_frontend_get_last_replay()
         handle_obs_event(title_for_replay(), path, "replay")
     elseif event == obs.OBS_FRONTEND_EVENT_RECORDING_STOPPED then
@@ -1502,8 +1397,8 @@ local function process_sfo_moved_events()
     end
 end
 
-local function process_pr_notify_events()
-    local events = pr_notify_read_new()
+local function process_bpr_notify_events()
+    local events = bpr_notify_read_new()
     for _, ev in ipairs(events) do
         local title
         if ev.duration and ev.duration > 0 then
@@ -1513,24 +1408,10 @@ local function process_pr_notify_events()
         end
         local sfo = sfo_status_read()
         if sfo.live and sfo.enabled then
-            enqueue_pending(title, ev.path, "clip_pr", ev.duration)
+            enqueue_pending(title, normalize_slashes(ev.path), "clip_bpr", ev.duration)
         else
             local folder = root_folder_basename("replay", ev.path)
-            enqueue_alert(title, body_saved_to(folder), meta_for_media("clip_pr", ev.path, ev.duration))
-        end
-    end
-end
-
-local function process_tr_notify_events()
-    local events = tr_notify_read_new()
-    for _, ev in ipairs(events) do
-        local title = title_for_clip(ev.duration)
-        local sfo = sfo_status_read()
-        if sfo.live and sfo.enabled then
-            enqueue_pending(title, ev.path, "clip_tr", ev.duration)
-        else
-            local folder = root_folder_basename("replay", ev.path)
-            enqueue_alert(title, body_saved_to(folder), meta_for_media("clip_tr", ev.path, ev.duration))
+            enqueue_alert(title, body_saved_to(folder), meta_for_media("clip_bpr", ev.path, ev.duration))
         end
     end
 end
@@ -1681,8 +1562,7 @@ end
 
 function script_tick(seconds)
     if STATE.exiting then return end
-    pcall(process_pr_notify_events)
-    pcall(process_tr_notify_events)
+    pcall(process_bpr_notify_events)
     pcall(process_efc_notify_events)
     pcall(process_sfo_moved_events)
     pcall(resolve_pending_if_sfo_down)

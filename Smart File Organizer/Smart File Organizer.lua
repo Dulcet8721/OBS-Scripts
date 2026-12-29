@@ -26,12 +26,6 @@ local MOVED_SLOT = 2048
 local MOVED_SLOTS = 128
 local MOVED_TOTAL = MOVED_HEADER + MOVED_SLOT * MOVED_SLOTS
 local MOVED_PAYLOAD_MAX = MOVED_SLOT - 12
-local PR_NOTIFY_NAME = "Local\\OBS_PR_Notify_v1"
-local TR_STATUS_NAME = "Local\\OBS_TR_Status_v1"
-local TR_NOTIFY_NAME = "Local\\OBS_TR_Notify_v1"
-local TR_STATUS_SIZE = 16
-local PR_STATUS_NAME = "Local\\OBS_PR_Status_v1"
-local PR_STATUS_SIZE = 16
 local CONFIG = {enabled = true,auto_split = false}
 
 local STATE = {
@@ -87,6 +81,7 @@ ffi.cdef[[
     DWORD GetWindowThreadProcessId(HWND hWnd, DWORD* lpdwProcessId);
     HANDLE OpenProcess(DWORD dwDesiredAccess, BOOL bInheritHandle, DWORD dwProcessId);
     BOOL CloseHandle(HANDLE hObject);
+    BOOL MoveFileW(LPCWSTR existing, LPCWSTR destination);
     BOOL QueryFullProcessImageNameW(HANDLE hProcess, DWORD dwFlags, unsigned short* lpExeName, DWORD* lpdwSize);
     int MultiByteToWideChar(UINT CodePage, DWORD dwFlags, const char* lpMultiByteStr, int cbMultiByte, unsigned short* lpWideCharStr, int cchWideChar);
     int WideCharToMultiByte(UINT CodePage, DWORD dwFlags, const unsigned short* lpWideCharStr, int cchWideChar, char* lpMultiByteStr, int cbMultiByte, const char* lpDefaultChar, int* lpUsedDefaultChar);
@@ -162,38 +157,6 @@ local function bridge_read_one()
     ffi.copy(buf, slot + 4, len)
     bridge_hdr[1] = rs + 1
     return ffi.string(buf, len)
-end
-
-local function pr_is_processing()
-    local h = kernel32.OpenFileMappingW(0x0004, 0, bridge_wide(PR_STATUS_NAME))
-    if h == nil or h == ffi.cast("HANDLE", 0) then return false end
-    local v = kernel32.MapViewOfFile(h, 0x0004, 0, 0, PR_STATUS_SIZE)
-    if v == nil then
-        kernel32.CloseHandle(h)
-        return false
-    end
-    local hdr = ffi.cast("unsigned int*", v)
-    local version = tonumber(hdr[0])
-    local eff = tonumber(hdr[2])
-    kernel32.UnmapViewOfFile(v)
-    kernel32.CloseHandle(h)
-    return version == 1 and eff == 1
-end
-
-local function tr_is_processing()
-    local h = kernel32.OpenFileMappingW(0x0004, 0, bridge_wide(TR_STATUS_NAME))
-    if h == nil or h == ffi.cast("HANDLE", 0) then return false end
-    local v = kernel32.MapViewOfFile(h, 0x0004, 0, 0, TR_STATUS_SIZE)
-    if v == nil then
-        kernel32.CloseHandle(h)
-        return false
-    end
-    local hdr = ffi.cast("unsigned int*", v)
-    local version = tonumber(hdr[0])
-    local eff     = tonumber(hdr[2])
-    kernel32.UnmapViewOfFile(v)
-    kernel32.CloseHandle(h)
-    return version == 1 and eff == 1
 end
 
 local function status_open()
@@ -945,11 +908,31 @@ local function queue_file(path, media_type, context)
     return true
 end
 
-local function process_file(job)
-    if not CONFIG.enabled then return true end
-    if job.media_type == "replay" and tr_is_processing() then
+local function move_hls_pair(job, directory, folder)
+    local playlist = job.path
+    local media = playlist:sub(1, -6) .. ".ts"
+    local dest = directory .. "/" .. basename(playlist)
+    local dest_media = directory .. "/" .. basename(media)
+    if job.media_type ~= "child_replay" or not file_exists(media)
+        or file_exists(dest) or file_exists(dest_media) then
+        moved_write(playlist, basename(dirname(playlist)), 0)
         return true
     end
+    if not is_file_unlocked(media) then return false end
+    local src_list, dst_list = utf8_to_wide(playlist), utf8_to_wide(dest)
+    local src_ts, dst_ts = utf8_to_wide(media), utf8_to_wide(dest_media)
+    if not src_list or not dst_list or not src_ts or not dst_ts then return false end
+    if kernel32.MoveFileW(src_ts, dst_ts) == 0 then return false end
+    if kernel32.MoveFileW(src_list, dst_list) == 0 then
+        kernel32.MoveFileW(dst_ts, src_ts)
+        return false
+    end
+    moved_write(playlist, folder, 1)
+    return true
+end
+
+local function process_file(job)
+    if not CONFIG.enabled then return true end
     local path = job.path
     if not file_exists(path) then return true end
     local context = job.context
@@ -984,6 +967,9 @@ local function process_file(job)
     end
     if not file_exists(target_directory) then
         if not recursive_mkdir(target_directory) then return false end
+    end
+    if path:sub(-5):lower() == ".m3u8" then
+        return move_hls_pair(job, target_directory, folder)
     end
     local target = uniquify_path(target_directory .. "/" .. basename(path))
     local result = obs.os_rename(path, target)
@@ -1319,7 +1305,7 @@ local function on_frontend_event(event)
             on_recording_stopped()
         end
     elseif event == obs.OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED then
-        if CONFIG.enabled and not pr_is_processing() and not tr_is_processing() then
+        if CONFIG.enabled then
             local path = obs.obs_frontend_get_last_replay()
             if path and path ~= "" then
                 refresh_focus_now()
