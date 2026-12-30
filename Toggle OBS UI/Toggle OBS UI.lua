@@ -31,14 +31,6 @@ ffi.cdef[[
     DWORD GetWindowThreadProcessId(HWND hWnd, DWORD* lpdwProcessId);
     DWORD GetCurrentProcessId(void);
     void* GetForegroundWindow(void);
-    typedef struct { long x, y; } TogglePoint;
-    typedef struct { DWORD size, flags; HANDLE cursor; union { TogglePoint pos; int64_t packed; }; } ToggleCursor;
-    BOOL GetCursorInfo(ToggleCursor *info);
-    HANDLE LoadCursorW(HANDLE instance, const wchar_t *name);
-    HWND WindowFromPoint(int64_t point);
-    BOOL ScreenToClient(HWND hwnd, TogglePoint *point);
-    BOOL GetClientRect(HWND hwnd, long *rect);
-    short GetAsyncKeyState(int key);
     void keybd_event(uint8_t bVk, uint8_t bScan, uint32_t dwFlags, intptr_t dwExtraInfo);
     int WideCharToMultiByte(UINT CodePage, DWORD dwFlags, const wchar_t* lpWideCharStr, int cchWideChar, char* lpMultiByteStr, int cbMultiByte, const char* lpDefaultChar, BOOL* lpUsedDefaultChar);
 ]]
@@ -311,63 +303,6 @@ local function find_scripts_window(obs_hwnd)
     return hwnd
 end
 
-local resize_cursors = {}
-local WM_SETCURSOR = 0x0020
-local CLIENT_MOUSE_MOVE = 0x02000001
-for id = 32642, 32645 do
-    resize_cursors[#resize_cursors + 1] = user32.LoadCursorW(nil, ffi.cast("const wchar_t*", id))
-end
-
-local cursor_info = ffi.new("ToggleCursor")
-cursor_info.size = ffi.sizeof(cursor_info)
-local client_rect = ffi.new("long[4]")
-local watched_window, watch_attempts, on_border, opening_window
-
-local function stop_cursor_watch()
-    watched_window = nil
-    opening_window = nil
-    on_border = false
-end
-
-local function check_scripts_cursor()
-    if not watched_window then
-        watch_attempts = watch_attempts - 1
-        if watch_attempts <= 0 then
-            obs.timer_remove(check_scripts_cursor)
-            return
-        end
-        local scripts = find_scripts_window(opening_window)
-        if not is_valid_hwnd(scripts) or user32.IsWindowVisible(scripts) == 0 then return end
-        watched_window = scripts
-    end
-    local hwnd = watched_window
-    if user32.IsWindowVisible(hwnd) == 0 then
-        obs.timer_remove(check_scripts_cursor)
-        stop_cursor_watch()
-        return
-    end
-    if user32.GetForegroundWindow() ~= hwnd or user32.GetAsyncKeyState(1) < 0
-        or user32.GetCursorInfo(cursor_info) == 0 or cursor_info.flags ~= 1 then
-        on_border = false
-        return
-    end
-    local resizing = false
-    for _, cursor in ipairs(resize_cursors) do
-        if cursor_info.cursor == cursor then resizing = true end
-    end
-    if not resizing or user32.WindowFromPoint(cursor_info.packed) ~= hwnd then
-        on_border = false
-        return
-    end
-    local p = cursor_info.pos
-    if user32.ScreenToClient(hwnd, p) == 0 or user32.GetClientRect(hwnd, client_rect) == 0 then return end
-    local inside = p.x >= 0 and p.y >= 0 and p.x < client_rect[2] and p.y < client_rect[3]
-    if inside and on_border then
-        user32.PostMessageA(hwnd, WM_SETCURSOR, ffi.cast("intptr_t", hwnd), CLIENT_MOUSE_MOVE)
-    end
-    on_border = not inside
-end
-
 local function press_key(vk)
     user32.keybd_event(vk, 0, 0, 0)
     user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
@@ -392,18 +327,11 @@ open_scripts_menu = function(hwnd)
         if not obs_has_focus() then return end
         press_key(VK_DOWN)
     end
-    if obs_has_focus() then
-        press_key(VK_RETURN)
-        opening_window = hwnd
-        watch_attempts = 41
-        obs.timer_add(check_scripts_cursor, 50)
-    end
+    if obs_has_focus() then press_key(VK_RETURN) end
 end
 
 local function toggle_obs_ui(pressed)
     if not pressed then return end
-    obs.timer_remove(check_scripts_cursor)
-    stop_cursor_watch()
     local obs_hwnd = find_obs_window()
     if not is_valid_hwnd(obs_hwnd) then return end
     local scripts_hwnd = nil
@@ -460,8 +388,6 @@ function script_defaults(settings)
 end
 
 function script_unload()
-    obs.timer_remove(check_scripts_cursor)
-    stop_cursor_watch()
     cancel_pending_uncloak()
     if default_loc then pcall(obs.obs_data_release, default_loc); default_loc = nil end
     if current_loc then pcall(obs.obs_data_release, current_loc); current_loc = nil end

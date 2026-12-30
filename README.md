@@ -5,7 +5,7 @@
 [![Downloads](https://img.shields.io/github/downloads/Dulcet8721/OBS-Scripts/total?label=downloads&logo=github)](https://github.com/Dulcet8721/OBS-Scripts/releases)
 [![Documentation](https://img.shields.io/badge/docs-GitHub%20Wiki-181717?logo=github&logoColor=white)](../../wiki)  
 
-Это набор Lua-скриптов для OBS Studio: сохранение частичных повторов, автоматическая сортировка файлов, визуальные и звуковые уведомления, сжатие видеофайлов через внешний FFmpeg, управление источниками, переключение видимости OBS по горячей клавише.
+Это набор Lua-скриптов для OBS Studio: сохранение частичных повторов, автоматическая сортировка файлов, визуальные и звуковые уведомления, сжатие видеофайлов, управление источниками, переключение видимости OBS по горячей клавише.
 
 Все скрипты могут работать независимо, но некоторые вместе имеют интеграцию и образуют единую систему.
 
@@ -29,15 +29,15 @@
 
 ---
 
-### 💾 External FFmpeg Compress
+### 💾 Video Compress
 
 **Возможности:**
-- Сжатие видеофайлов программным кодировщиком `H.264` через FFmpeg `libx264`.
+- Сжатие видеофайлов в `H.264` программным кодировщиком `libx264` из комплекта OBS.
 - Настройка степени сжатия CRF, выходного разрешения и частоты кадров. 
 - Поддержка аппаратного ускорения декодирования.
 - Интеграция с [Notifier](../../wiki/Notifier)
 
-[Подробное описание External FFmpeg Compress →](../../wiki/External-FFmpeg-Compress)
+[Подробное описание Video Compress →](../../wiki/Video-Compress)
 
 ---
 
@@ -46,7 +46,7 @@
 **Возможности:**
 - Визуальные и звуковые уведомления сигнализирующие о сохранении файлов OBS.
 - Настройка масштаба, позиции, длительности, звука и громкости уведомлений.
-- Интеграция с [Better Partial Replay](../../wiki/Better-Partial-Replay), [Smart File Organizer](../../wiki/Smart-File-Organizer) и [External FFmpeg Compress](../../wiki/External-FFmpeg-Compress).
+- Интеграция с [Better Partial Replay](../../wiki/Better-Partial-Replay), [Smart File Organizer](../../wiki/Smart-File-Organizer) и [Video Compress](../../wiki/Video-Compress).
 
 [Подробное описание Notifier →](../../wiki/Notifier)
 
@@ -91,7 +91,7 @@
 | Скрипт | Минимальная версия OBS | Платформа |
 | :--- | :--- | :--- |
 | Better Partial Replay | 33.0.0+ | Windows |
-| External FFmpeg Compress | 21.0.0+ | Windows |
+| Video Compress | 33.0.0+ | Windows |
 | Notifier | 29.0.0+ | Windows |
 | Smart File Organizer | 30.2.0+ | Windows |
 | Source Switcher | 29.0.0+ | Windows |
@@ -105,7 +105,7 @@
 2. Распакуйте архив в любую удобную папку.
 3. Откройте OBS Studio.
 4. В меню выберите **Сервис → Скрипты**.
-5. Нажмите **«+»** и выберите нужный `.lua`-скрипт (для Better Partial Replay файл `BPRHelper.dll` должен лежать рядом со скриптом).
+5. Нажмите **«+»** и выберите нужный `.lua`-скрипт. Рядом с `Better Partial Replay.lua` должен лежать файл `BPRHelper.dll`, с `Video Compress.lua` - `VideoCompress.exe`, а с `Notifier.lua` - `MediaInfo.exe` для определения длительности видео.
 6. Прочитайте подробное описание скрипта и его настроек.
 7. Настройте скрипт как вам удобно и используйте.
 

@@ -91,13 +91,13 @@ local open_in_explorer = true
 local global_settings = nil
 local comp_state = nil
 
-local EFC_NOTIFY_NAME = "Local\\OBS_EFC_Notify_v1"
-local EFC_NOTIFY_HEADER = 8
-local EFC_NOTIFY_SLOT = 1024
-local EFC_NOTIFY_SLOTS = 128
-local EFC_NOTIFY_TOTAL = EFC_NOTIFY_HEADER + EFC_NOTIFY_SLOT * EFC_NOTIFY_SLOTS
-local EFC_NOTIFY_PAYLOAD_MAX = EFC_NOTIFY_SLOT - 8
-local efc_notify_handle, efc_notify_view, efc_notify_hdr = nil, nil, nil
+local VC_NOTIFY_NAME = "Local\\OBS_VC_Notify_v1"
+local VC_NOTIFY_HEADER = 8
+local VC_NOTIFY_SLOT = 1024
+local VC_NOTIFY_SLOTS = 128
+local VC_NOTIFY_TOTAL = VC_NOTIFY_HEADER + VC_NOTIFY_SLOT * VC_NOTIFY_SLOTS
+local VC_NOTIFY_PAYLOAD_MAX = VC_NOTIFY_SLOT - 8
+local vc_notify_handle, vc_notify_view, vc_notify_hdr = nil, nil, nil
 
 local function getString(key)
     local str = current_loc and obs.obs_data_get_string(current_loc, key) or ""
@@ -122,43 +122,43 @@ function script_description()
     return getString("ScriptDescription")
 end
 
-local function efc_notify_open()
-    if efc_notify_view then return true end
-    efc_notify_handle = kernel32.CreateFileMappingW(ffi.cast("HANDLE", -1), nil, 0x04, 0, EFC_NOTIFY_TOTAL, utf8_to_wide(EFC_NOTIFY_NAME))
-    if efc_notify_handle == nil or efc_notify_handle == ffi.cast("HANDLE", 0) then
-        efc_notify_handle = nil
+local function vc_notify_open()
+    if vc_notify_view then return true end
+    vc_notify_handle = kernel32.CreateFileMappingW(ffi.cast("HANDLE", -1), nil, 0x04, 0, VC_NOTIFY_TOTAL, utf8_to_wide(VC_NOTIFY_NAME))
+    if vc_notify_handle == nil or vc_notify_handle == ffi.cast("HANDLE", 0) then
+        vc_notify_handle = nil
         return false
     end
-    efc_notify_view = kernel32.MapViewOfFile(efc_notify_handle, 0x000F001F, 0, 0, EFC_NOTIFY_TOTAL)
-    if efc_notify_view == nil then
-        kernel32.CloseHandle(efc_notify_handle)
-        efc_notify_handle = nil
+    vc_notify_view = kernel32.MapViewOfFile(vc_notify_handle, 0x000F001F, 0, 0, VC_NOTIFY_TOTAL)
+    if vc_notify_view == nil then
+        kernel32.CloseHandle(vc_notify_handle)
+        vc_notify_handle = nil
         return false
     end
-    efc_notify_hdr = ffi.cast("unsigned int*", efc_notify_view)
+    vc_notify_hdr = ffi.cast("unsigned int*", vc_notify_view)
     return true
 end
 
-local function efc_notify_close()
-    if efc_notify_view then kernel32.UnmapViewOfFile(efc_notify_view); efc_notify_view = nil end
-    if efc_notify_handle then kernel32.CloseHandle(efc_notify_handle); efc_notify_handle = nil end
-    efc_notify_hdr = nil
+local function vc_notify_close()
+    if vc_notify_view then kernel32.UnmapViewOfFile(vc_notify_view); vc_notify_view = nil end
+    if vc_notify_handle then kernel32.CloseHandle(vc_notify_handle); vc_notify_handle = nil end
+    vc_notify_hdr = nil
 end
 
-local function efc_notify_write(path)
-    if not efc_notify_view or not efc_notify_hdr then
-        if not efc_notify_open() then return end
+local function vc_notify_write(path)
+    if not vc_notify_view or not vc_notify_hdr then
+        if not vc_notify_open() then return end
     end
     path = tostring(path or "")
     local plen = #path
-    if plen == 0 or plen > EFC_NOTIFY_PAYLOAD_MAX then return end
-    local ws = efc_notify_hdr[0]
-    local idx = ws % EFC_NOTIFY_SLOTS
-    local slot = ffi.cast("unsigned char*", efc_notify_view) + EFC_NOTIFY_HEADER + idx * EFC_NOTIFY_SLOT
+    if plen == 0 or plen > VC_NOTIFY_PAYLOAD_MAX then return end
+    local ws = vc_notify_hdr[0]
+    local idx = ws % VC_NOTIFY_SLOTS
+    local slot = ffi.cast("unsigned char*", vc_notify_view) + VC_NOTIFY_HEADER + idx * VC_NOTIFY_SLOT
     ffi.cast("unsigned int*", slot)[0] = 0
     ffi.cast("unsigned int*", slot + 4)[0] = plen
     ffi.copy(slot + 8, path, plen)
-    efc_notify_hdr[0] = ws + 1
+    vc_notify_hdr[0] = ws + 1
 end
 
 local function launch(exe, command, directory)
@@ -207,7 +207,7 @@ function script_tick(seconds)
     local path = comp_state.output
     close_job()
     if not success then return end
-    efc_notify_write(path)
+    vc_notify_write(path)
     if open_in_explorer then
         local h = launch(nil, 'explorer.exe /select,"' .. path:gsub("/", "\\") .. '"', nil)
         if h ~= nil then kernel32.CloseHandle(h) end
@@ -217,7 +217,7 @@ end
 function script_load(settings)
     init_locale()
     script_update(settings)
-    efc_notify_open()
+    vc_notify_open()
 end
 
 function script_save(settings)
@@ -268,7 +268,7 @@ function script_unload()
         kernel32.SetEvent(comp_state.stop)
         close_job()
     end
-    efc_notify_close()
+    vc_notify_close()
     if global_settings then pcall(obs.obs_data_release, global_settings); global_settings = nil end
     if default_loc then pcall(obs.obs_data_release, default_loc); default_loc = nil end
     if current_loc then pcall(obs.obs_data_release, current_loc); current_loc = nil end

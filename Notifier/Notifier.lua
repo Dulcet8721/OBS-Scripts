@@ -9,7 +9,7 @@ local SFO_MOVED_SLOTS = 128
 local SFO_MOVED_TOTAL = SFO_MOVED_HEADER + SFO_MOVED_SLOT * SFO_MOVED_SLOTS
 local SFO_MOVED_PAYLOAD_MAX = SFO_MOVED_SLOT - 12
 local BPR_NOTIFY_NAME = "Local\\OBS_BPR_Notify_v1"
-local EFC_NOTIFY_NAME = "Local\\OBS_EFC_Notify_v1"
+local VC_NOTIFY_NAME = "Local\\OBS_VC_Notify_v1"
 local CLIP_NOTIFY_HEADER = 8
 local CLIP_NOTIFY_SLOT = 1024
 local CLIP_NOTIFY_SLOTS = 128
@@ -624,8 +624,8 @@ local function bpr_notify_read_new()
     return read_clip_events(BPR_NOTIFY_NAME)
 end
 
-local function efc_notify_read_new()
-    return read_clip_events(EFC_NOTIFY_NAME)
+local function vc_notify_read_new()
+    return read_clip_events(VC_NOTIFY_NAME)
 end
 
 local function list_sound_files()
@@ -1306,8 +1306,8 @@ local function process_bpr_notify_events()
     end
 end
 
-local function process_efc_notify_events()
-    local events = efc_notify_read_new()
+local function process_vc_notify_events()
+    local events = vc_notify_read_new()
     for _, ev in ipairs(events) do
         local title = getString("CompressionComplete")
         local folder = basename(dirname(ev.path))
@@ -1453,7 +1453,7 @@ end
 function script_tick(seconds)
     if STATE.exiting then return end
     pcall(process_bpr_notify_events)
-    pcall(process_efc_notify_events)
+    pcall(process_vc_notify_events)
     pcall(process_sfo_moved_events)
     pcall(resolve_pending_if_sfo_down)
 end
