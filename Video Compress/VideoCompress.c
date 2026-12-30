@@ -135,7 +135,8 @@ static int open_decoder(Job *j, int hardware)
     j->hw_format = AV_PIX_FMT_NONE;
     if (hardware) {
         const enum AVHWDeviceType devices[] = {
-            AV_HWDEVICE_TYPE_CUDA, AV_HWDEVICE_TYPE_D3D11VA, AV_HWDEVICE_TYPE_DXVA2
+            AV_HWDEVICE_TYPE_CUDA, AV_HWDEVICE_TYPE_QSV,
+            AV_HWDEVICE_TYPE_D3D11VA, AV_HWDEVICE_TYPE_DXVA2
         };
         for (size_t n = 0; !dec && n < sizeof(devices) / sizeof(devices[0]); ++n) {
             void *cursor = NULL;
@@ -181,7 +182,10 @@ static int open_output(Job *j, const AVOutputFormat *fmt, const char *path)
     enc->height = j->height ? j->height : j->dec->height & ~1;
     enc->width = 2 * ff.av_rescale(j->dec->width, enc->height, 2LL * j->dec->height);
     if (enc->width < 2 || enc->height < 2) return -1;
-    enc->pix_fmt = AV_PIX_FMT_YUV420P;
+    int direct_hw = j->hw_format != AV_PIX_FMT_NONE && !j->fps &&
+        enc->width == j->dec->width && enc->height == j->dec->height &&
+        j->video->codecpar->format == AV_PIX_FMT_YUV420P;
+    enc->pix_fmt = direct_hw ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
     enc->framerate = j->fps ? (AVRational){j->fps, 1} : ff.av_guess_frame_rate(j->in, j->video, NULL);
     enc->time_base = j->fps ? av_inv_q(enc->framerate) : j->video->time_base;
     enc->sample_aspect_ratio = ff.av_guess_sample_aspect_ratio(j->in, j->video, NULL);
@@ -242,7 +246,8 @@ static int open_filters(Job *j, AVFrame *f)
         ff.avfilter_link(last, 0, node, 0) < 0) return -1;
     last = node;
     if (ff.avfilter_graph_create_filter(&node, ff.avfilter_get_by_name("format"), "format",
-            "pix_fmts=yuv420p", NULL, j->graph) < 0 || ff.avfilter_link(last, 0, node, 0) < 0 ||
+            j->enc->pix_fmt == AV_PIX_FMT_NV12 ? "pix_fmts=nv12" : "pix_fmts=yuv420p",
+            NULL, j->graph) < 0 || ff.avfilter_link(last, 0, node, 0) < 0 ||
         ff.avfilter_graph_create_filter(&j->sink, ff.avfilter_get_by_name("buffersink"), "sink",
             NULL, NULL, j->graph) < 0 || ff.avfilter_link(node, 0, j->sink, 0) < 0) return -1;
     return ff.avfilter_graph_config(j->graph, NULL);
@@ -265,7 +270,6 @@ static int encode(Job *j, AVFrame *f)
 static int filter(Job *j, AVFrame *f)
 {
     if (f) {
-        if (!j->graph && open_filters(j, f) < 0) return -1;
         int64_t duration = f->duration;
         if (duration <= 0) {
             AVRational rate = ff.av_guess_frame_rate(j->in, j->video, f);
@@ -273,8 +277,17 @@ static int filter(Job *j, AVFrame *f)
         }
         f->pts = f->best_effort_timestamp == AV_NOPTS_VALUE ? j->end_pts : f->best_effort_timestamp;
         j->end_pts = f->pts + duration;
+        if (!j->graph && !j->fps && f->format == j->enc->pix_fmt &&
+            f->width == j->enc->width && f->height == j->enc->height) {
+            f->pict_type = AV_PICTURE_TYPE_NONE;
+            return encode(j, f);
+        }
+        if (!j->graph && open_filters(j, f) < 0) return -1;
         if (ff.av_buffersrc_add_frame_flags(j->source, f, 0) < 0) return -1;
-    } else if (!j->graph || ff.av_buffersrc_close(j->source, j->end_pts, 0) < 0) return -1;
+    } else {
+        if (!j->graph) return 0;
+        if (ff.av_buffersrc_close(j->source, j->end_pts, 0) < 0) return -1;
+    }
     int rc;
     while ((rc = ff.av_buffersink_get_frame(j->sink, j->filtered)) >= 0) {
         AVFrame *out = j->filtered;
