@@ -3,9 +3,6 @@ local LOCALE_BASENAME = "Smart File Organizer"
 local MOVE_DEADLINE_MS = 30000
 local MOVE_RETRY_DELAY_MS = 100
 local MAX_QUEUE_PER_TICK = 10
-local AUTO_STOP_TIMEOUT_MS = 10000
-local AUTO_START_RETRY_MS = 1000
-local AUTO_START_MAX_ATTEMPTS = 10
 local AUTO_SPLIT_GRACE_MS = 3000
 local PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 local CP_UTF8 = 65001
@@ -44,17 +41,10 @@ local STATE = {
     scene_item_cb = nil,
     active_context = nil,
     current_segment = nil,
+    split_requested = nil,
+    split_owned = false,
     last_focus_key = nil,
-    auto_stop_context = nil,
-    auto_stop_pending = false,
-    auto_stop_started_at = 0,
-    pending_auto_start = false,
-    pending_start_segment = nil,
-    auto_restart = false,
-    auto_start_attempts = 0,
-    auto_start_last_try = 0,
     auto_split_grace_until = 0,
-    baseline_refresh_pending = false,
     current_recording_file = nil,
     recording_output = nil,
     recording_signal_handler = nil,
@@ -214,7 +204,7 @@ local function moved_open()
     return true
 end
 
-local function moved_write(path, info, status)
+local function moved_write(path, info, status, target)
     if not STATE.moved_view or not STATE.moved_hdr then return end
     path = tostring(path or "")
     info = tostring(info or "")
@@ -230,6 +220,14 @@ local function moved_write(path, info, status)
     ffi.copy(slot + 12, path, plen)
     if ilen > 0 then
         ffi.copy(slot + 12 + plen, info, ilen)
+    end
+    local extra = slot + 12 + plen + ilen
+    local room = MOVED_PAYLOAD_MAX - plen - ilen
+    if room >= 4 then
+        local len = target and #target <= room - 4 and #target or 0
+        local size = ffi.new("uint32_t[1]",len)
+        ffi.copy(extra, size, 4)
+        if len > 0 then ffi.copy(extra + 4, target, len) end
     end
     STATE.moved_hdr[0] = ws + 1
 end
@@ -445,69 +443,6 @@ local function is_file_unlocked(path)
         return true
     end)
     return ok and result or true
-end
-
-local function output_directory(output)
-    if not output then return nil end
-    local dir = nil
-    local settings = obs.obs_output_get_settings(output)
-    if settings then
-        dir = obs.obs_data_get_string(settings, "directory")
-        obs.obs_data_release(settings)
-    end
-    if dir == "" then dir = nil end
-    return dir
-end
-
-local function replay_directory()
-    local output = obs.obs_frontend_get_replay_buffer_output()
-    if not output then return nil end
-    local dir = output_directory(output)
-    obs.obs_output_release(output)
-    return dir
-end
-
-local function recording_directory()
-    local output = obs.obs_frontend_get_recording_output()
-    if not output then return nil end
-    local dir = output_directory(output)
-    obs.obs_output_release(output)
-    return dir
-end
-
-local function profile_recording_directory()
-    if not obs.obs_frontend_get_profile_config or not obs.config_get_string then return nil end
-    local config = obs.obs_frontend_get_profile_config()
-    if not config then return nil end
-    local mode = obs.config_get_string(config, "Output", "Mode") or ""
-    local dir = nil
-    if mode:lower() == "advanced" then
-        local record_type = obs.config_get_string(config, "AdvOut", "RecType") or ""
-        if record_type ~= "Standard" then
-            dir = obs.config_get_string(config, "AdvOut", "FFFilePath")
-        else
-            dir = obs.config_get_string(config, "AdvOut", "RecFilePath")
-        end
-    else
-        dir = obs.config_get_string(config, "SimpleOutput", "FilePath")
-    end
-    if dir == "" then dir = nil end
-    return dir
-end
-
-local function resolve_base_directory(media_type, file_path)
-    local dir = nil
-    if media_type == "screenshot" then
-        dir = profile_recording_directory() or recording_directory()
-    elseif media_type == "recording" then
-        dir = recording_directory()
-    else
-        dir = replay_directory()
-    end
-    if not dir or dir == "" then
-        dir = dirname(file_path)
-    end
-    return normalize_slashes(dir):gsub("/+$", "")
 end
 
 local product_cache = {}
@@ -927,14 +862,14 @@ local function move_hls_pair(job, directory, folder)
         kernel32.MoveFileW(dst_ts, src_ts)
         return false
     end
-    moved_write(playlist, folder, 1)
+    moved_write(playlist, folder, 1, dest)
     return true
 end
 
 local function process_file(job)
     if not CONFIG.enabled then return true end
     local path = job.path
-    if not file_exists(path) then return true end
+    if not file_exists(path) then return false end
     local context = job.context
     if not context or not context.known then
         context = snapshot_context()
@@ -955,14 +890,14 @@ local function process_file(job)
         end
         folder = sanitize_folder_name(desk_name) or "Desktop"
     end
-    local base = context.base_dir or resolve_base_directory(job.media_type, path)
+    local base = context.base_dir or dirname(path)
     if not base or base == "" then base = dirname(path) end
     base = normalize_slashes(base):gsub("/+$", "")
     context.base_dir = base
     local target_directory = base .. "/" .. folder
     if not is_file_unlocked(path) then return false end
     if path_is_inside(path, target_directory) then
-        moved_write(path, folder, 1)
+        moved_write(path, folder, 1, path)
         return true
     end
     if not file_exists(target_directory) then
@@ -974,11 +909,11 @@ local function process_file(job)
     local target = uniquify_path(target_directory .. "/" .. basename(path))
     local result = obs.os_rename(path, target)
     if result == 0 then
-        moved_write(path, folder, 1)
+        moved_write(path, folder, 1, target)
         return true
     end
     if not file_exists(path) then
-        moved_write(path, folder, 1)
+        moved_write(path, folder, 1, target)
         return true
     end
     return false
@@ -1081,17 +1016,62 @@ local function disconnect_recording()
     STATE.current_recording_file = nil
 end
 
-local function recording_file_context(directory, allow_stale)
-    local source = nil
-    if STATE.auto_stop_context then
-        source = STATE.auto_stop_context
-    elseif CONFIG.auto_split and STATE.current_segment and (allow_stale or not STATE.baseline_refresh_pending) then
-        source = STATE.current_segment
-    else
-        source = STATE.active_context
+local function split_active()
+    return CONFIG.auto_split and STATE.split_owned
+end
+
+local function configure_split()
+    STATE.split_owned = false
+    if not CONFIG.enabled or not CONFIG.auto_split or not obs.obs_frontend_recording_split_file then return end
+    local cfg = obs.obs_frontend_get_profile_config()
+    if not cfg then return end
+    local advanced = (obs.config_get_string(cfg, "Output", "Mode") or ""):lower() == "advanced"
+    local section = advanced and "AdvOut" or "SimpleOutput"
+    if advanced and obs.config_get_bool(cfg, section, "RecSplitFile") then return end
+    local format = obs.config_get_string(cfg, section, "RecFormat2") or ""
+    local extension = ({hybrid_mp4="mp4", hybrid_mov="mov", fragmented_mp4="mp4",
+        fragmented_mov="mov", mpegts="ts"})[format] or format
+    if not ({mp4=true, mov=true, mkv=true, flv=true, ts=true})[extension] then return end
+    local dir = obs.config_get_string(cfg, section, advanced and "RecFilePath" or "FilePath")
+    local pattern = obs.config_get_string(cfg, "Output", "FilenameFormatting")
+    if not dir or dir == "" or not pattern or pattern == "" then return end
+    local output = obs.obs_frontend_get_recording_output()
+    if not output then return end
+    local id = obs.obs_output_get_id(output)
+    if id == "ffmpeg_muxer" or id == "mp4_output" or id == "mov_output" then
+        local data = obs.obs_data_create()
+        obs.obs_data_set_bool(data, "split_file", true)
+        obs.obs_data_set_int(data, "max_time_sec", 0)
+        obs.obs_data_set_int(data, "max_size_mb", 0)
+        obs.obs_data_set_string(data, "directory", dir)
+        obs.obs_data_set_string(data, "format", pattern)
+        obs.obs_data_set_string(data, "extension", extension)
+        obs.obs_data_set_bool(data, "allow_spaces", not obs.config_get_bool(cfg, section,
+            advanced and "RecFileNameWithoutSpace" or "FileNameWithoutSpace"))
+        obs.obs_data_set_bool(data, "allow_overwrite", obs.config_get_bool(cfg, "Output", "OverwriteIfExists"))
+        obs.obs_output_update(output, data)
+        obs.obs_data_release(data)
+        STATE.split_owned = true
     end
+    obs.obs_output_release(output)
+end
+
+local function release_split()
+    if not STATE.split_owned then return end
+    STATE.split_owned = false
+    local output = obs.obs_frontend_get_recording_output()
+    if not output then return end
+    local data = obs.obs_data_create()
+    obs.obs_data_set_bool(data, "split_file", false)
+    obs.obs_output_update(output, data)
+    obs.obs_data_release(data)
+    obs.obs_output_release(output)
+end
+
+local function recording_file_context(directory)
+    local source = split_active() and STATE.current_segment or STATE.active_context
     if source then
-        return {known = true, matched = source.matched and true or false, folder = source.folder, exe = source.exe, base_dir = directory}
+        return {known = true, matched = source.matched == true, folder = source.folder, exe = source.exe, base_dir = directory}
     end
     return {known = false, base_dir = directory}
 end
@@ -1111,8 +1091,11 @@ on_recording_file_changed = function(calldata)
             queue_file(previous, "recording", recording_file_context(dirname(previous)))
         end
         STATE.current_recording_file = next_file
-        if next_file and next_file ~= "" and next_file ~= previous and CONFIG.auto_split and not STATE.auto_stop_pending and not STATE.pending_auto_start then
-            STATE.baseline_refresh_pending = true
+        if next_file and next_file ~= "" and next_file ~= previous and split_active() then
+            STATE.current_segment = STATE.split_requested or STATE.focus_context
+            STATE.split_requested = nil
+            STATE.last_focus_key = focus_key(STATE.current_segment)
+            STATE.auto_split_grace_until = 0
         end
     end)
 end
@@ -1134,153 +1117,49 @@ local function connect_recording()
 end
 
 local function on_recording_started()
-    local pending = STATE.pending_start_segment
-    STATE.pending_start_segment = nil
-    STATE.auto_stop_context = nil
-    STATE.auto_stop_pending = false
-    STATE.auto_stop_started_at = 0
-    STATE.pending_auto_start = false
-    STATE.auto_restart = false
-    STATE.auto_start_attempts = 0
-    STATE.auto_start_last_try = 0
-    STATE.baseline_refresh_pending = false
+    STATE.split_requested = nil
     connect_recording()
-    if CONFIG.auto_split then
-        if not pending then
-            refresh_focus_now()
-        end
-        STATE.current_segment = pending or STATE.focus_context
+    refresh_focus_now()
+    if split_active() then
+        STATE.current_segment = snapshot_context()
         STATE.last_focus_key = focus_key(STATE.current_segment)
-        STATE.auto_split_grace_until = pending and 0 or (now_ms() + AUTO_SPLIT_GRACE_MS)
+        STATE.auto_split_grace_until = now_ms() + AUTO_SPLIT_GRACE_MS
         STATE.active_context = nil
     else
-        STATE.current_segment = nil
-        STATE.last_focus_key = nil
-        STATE.auto_split_grace_until = 0
-        refresh_focus_now()
         STATE.active_context = snapshot_context()
     end
 end
 
 local function on_recording_stopped()
-    local path = obs.obs_frontend_get_last_recording()
-    if not path or path == "" then
-        path = STATE.current_recording_file
-    end
-    local context = nil
+    local path = STATE.current_recording_file
+    if not path or path == "" then path = obs.obs_frontend_get_last_recording() end
     if path and path ~= "" then
-        context = recording_file_context(dirname(path), true)
-    else
-        local source = STATE.auto_stop_context or STATE.current_segment or STATE.active_context
-        if source then
-            context = {known = true, matched = source.matched and true or false, folder = source.folder, exe = source.exe}
-        else
-            context = { known = false }
-        end
+        queue_file(path, "recording", recording_file_context(dirname(path)))
     end
-    if path and path ~= "" then
-        queue_file(path, "recording", context)
-    end
-    local restart = CONFIG.auto_split and STATE.auto_restart
     disconnect_recording()
     STATE.current_segment = nil
     STATE.active_context = nil
-    STATE.auto_stop_context = nil
-    STATE.auto_stop_pending = false
-    STATE.auto_stop_started_at = 0
-    STATE.auto_restart = false
+    STATE.split_requested = nil
     STATE.last_focus_key = nil
     STATE.auto_split_grace_until = 0
-    STATE.baseline_refresh_pending = false
-    if restart then
-        STATE.pending_auto_start = true
-        STATE.auto_start_attempts = 0
-        STATE.auto_start_last_try = 0
-    end
 end
 
 local function auto_split_tick()
-    if not CONFIG.auto_split then return end
-    local now = now_ms()
-    if STATE.pending_auto_start then
-        if recording_active() then
-            STATE.pending_auto_start = false
-            if STATE.pending_start_segment then
-                STATE.current_segment = STATE.pending_start_segment
-                STATE.pending_start_segment = nil
-                STATE.last_focus_key = focus_key(STATE.current_segment)
-                STATE.auto_split_grace_until = 0
-            end
-            return
-        end
-        if STATE.auto_start_attempts >= AUTO_START_MAX_ATTEMPTS then
-            STATE.pending_auto_start = false
-            STATE.pending_start_segment = nil
-            STATE.auto_restart = false
-            return
-        end
-        if now - STATE.auto_start_last_try >= AUTO_START_RETRY_MS then
-            STATE.auto_start_last_try = now
-            STATE.auto_start_attempts = STATE.auto_start_attempts + 1
-            obs.obs_frontend_recording_start()
-        end
-        return
-    end
-    if not recording_active() then
-        if STATE.auto_stop_pending and STATE.auto_stop_started_at > 0 and now - STATE.auto_stop_started_at >= AUTO_STOP_TIMEOUT_MS then
-            local restart = STATE.auto_restart
-            STATE.auto_stop_pending = false
-            STATE.auto_stop_started_at = 0
-            STATE.auto_stop_context = nil
-            STATE.auto_restart = false
-            if restart then
-                STATE.pending_auto_start = true
-                STATE.auto_start_attempts = 0
-                STATE.auto_start_last_try = 0
-            end
-        end
-        STATE.current_segment = nil
-        STATE.last_focus_key = nil
-        STATE.auto_split_grace_until = 0
-        STATE.baseline_refresh_pending = false
-        return
-    end
-    if STATE.auto_stop_pending then
-        if STATE.auto_stop_started_at > 0 and now - STATE.auto_stop_started_at >= AUTO_STOP_TIMEOUT_MS then
-            STATE.auto_stop_started_at = now
-            obs.obs_frontend_recording_stop()
-        end
-        return
-    end
+    if not split_active() or not STATE.recording_output or not recording_active() then return end
+    if STATE.split_requested or obs.obs_frontend_recording_paused() then return end
     local focus = STATE.focus_context
     local key = focus_key(focus)
-    if STATE.auto_split_grace_until > 0 then
-        if now < STATE.auto_split_grace_until then
-            if key ~= STATE.last_focus_key then
-                STATE.current_segment = focus
-                STATE.last_focus_key = key
-            end
-            return
-        end
-        STATE.auto_split_grace_until = 0
-    end
-    if not STATE.last_focus_key then
-        STATE.last_focus_key = key
+    if key == STATE.last_focus_key then return end
+    if not STATE.last_focus_key or now_ms() < STATE.auto_split_grace_until then
         STATE.current_segment = focus
+        STATE.last_focus_key = key
         return
     end
-    if key == STATE.last_focus_key then return end
-    local previous = STATE.current_segment or { matched = false }
-    STATE.last_focus_key = key
-    if (focus and focus.matched) or previous.matched then
-        STATE.auto_stop_context = {known = true, matched = previous.matched and true or false, folder = previous.folder, exe = previous.exe}
-        STATE.pending_start_segment = focus
-        STATE.auto_restart = true
-        STATE.auto_stop_pending = true
-        STATE.auto_stop_started_at = now
-        obs.obs_frontend_recording_stop()
-    else
-        STATE.current_segment = focus
+    STATE.split_requested = snapshot_context()
+    local ok, accepted = pcall(obs.obs_frontend_recording_split_file)
+    if not ok or not accepted then
+        STATE.split_requested = nil
+        STATE.last_focus_key = key
     end
 end
 
@@ -1296,6 +1175,9 @@ local function on_frontend_event(event)
         if CONFIG.enabled then
             rescan_sources()
         end
+    elseif event == obs.OBS_FRONTEND_EVENT_RECORDING_STARTING then
+        release_split()
+        configure_split()
     elseif event == obs.OBS_FRONTEND_EVENT_RECORDING_STARTED then
         if CONFIG.enabled then
             on_recording_started()
@@ -1304,6 +1186,7 @@ local function on_frontend_event(event)
         if CONFIG.enabled then
             on_recording_stopped()
         end
+        release_split()
     elseif event == obs.OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED then
         if CONFIG.enabled then
             local path = obs.obs_frontend_get_last_replay()
@@ -1351,7 +1234,8 @@ function script_properties()
     local props = obs.obs_properties_create()
     local m = obs.obs_properties_create()
     obs.obs_properties_add_bool(m, "enabled", getString("EnableSorting"))
-    obs.obs_properties_add_bool(m, "auto_split", getString("AutoSplit"))
+    local split = obs.obs_properties_add_bool(m, "auto_split", getString("AutoSplit"))
+    obs.obs_property_set_long_description(split, getString("AutoSplitHint"))
     obs.obs_properties_add_group(props, "group_management", getString("GroupManagement"), obs.OBS_GROUP_NORMAL, m)
     return props
 end
@@ -1375,30 +1259,24 @@ end
 function script_update(settings)
     read_settings(settings)
     status_update()
+    if not CONFIG.enabled or not split_active() then STATE.split_requested = nil end
     if not CONFIG.enabled then
         STATE.queue = {}
         STATE.seen = {}
         disconnect_recording()
-        STATE.pending_auto_start = false
-        STATE.pending_start_segment = nil
-        STATE.auto_restart = false
-        STATE.auto_start_attempts = 0
-        STATE.auto_start_last_try = 0
-        STATE.auto_stop_pending = false
-        STATE.auto_stop_started_at = 0
-        STATE.auto_stop_context = nil
+
         STATE.current_segment = nil
         STATE.active_context = nil
         STATE.last_focus_key = nil
         STATE.auto_split_grace_until = 0
-        STATE.baseline_refresh_pending = false
+
         return
     end
     local active = recording_active()
     if active and not STATE.recording_output then
         on_recording_started()
     end
-    if CONFIG.auto_split then
+    if split_active() then
         STATE.active_context = nil
         if active and not STATE.current_segment then
             refresh_focus_now()
@@ -1407,15 +1285,10 @@ function script_update(settings)
             STATE.auto_split_grace_until = now_ms() + AUTO_SPLIT_GRACE_MS
         end
     else
-        STATE.pending_auto_start = false
-        STATE.pending_start_segment = nil
-        STATE.auto_restart = false
-        STATE.auto_start_attempts = 0
-        STATE.auto_start_last_try = 0
         STATE.current_segment = nil
         STATE.last_focus_key = nil
         STATE.auto_split_grace_until = 0
-        STATE.baseline_refresh_pending = false
+
         if active then
             refresh_focus_now()
             STATE.active_context = snapshot_context()
@@ -1448,25 +1321,19 @@ function script_tick(seconds)
     pcall(read_bridge)
     pcall(process_queue)
     local active = recording_active()
-    if active and STATE.recording_output and not CONFIG.auto_split then
+    if active and STATE.recording_output and not split_active() then
         local focus = STATE.focus_context
         if focus and focus.matched then
             STATE.active_context = focus
         end
     end
-    if STATE.baseline_refresh_pending then
-        STATE.baseline_refresh_pending = false
-        if CONFIG.auto_split and active then
-            STATE.current_segment = STATE.focus_context
-            STATE.last_focus_key = focus_key(STATE.current_segment)
-        end
-    end
-    if CONFIG.auto_split then
+    if split_active() then
         pcall(auto_split_tick)
     end
 end
 
 function script_unload()
+    pcall(release_split)
     pcall(disconnect_recording)
     pcall(release_source_signals)
     if default_loc then pcall(obs.obs_data_release, default_loc); default_loc = nil end
@@ -1481,12 +1348,7 @@ function script_unload()
     STATE.active_context = nil
     STATE.current_segment = nil
     STATE.last_focus_key = nil
-    STATE.auto_stop_context = nil
-    STATE.auto_stop_pending = false
-    STATE.auto_stop_started_at = 0
-    STATE.pending_auto_start = false
-    STATE.pending_start_segment = nil
-    STATE.auto_restart = false
+
     STATE.auto_split_grace_until = 0
-    STATE.baseline_refresh_pending = false
+
 end

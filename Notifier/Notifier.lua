@@ -101,7 +101,37 @@ ffi.cdef[[
     BOOL CloseHandle(HANDLE);
     HANDLE CreateFileW(const wchar_t*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE);
     BOOL ReadFile(HANDLE, void*, DWORD, DWORD*, void*);
-    BOOL SetFilePointerEx(HANDLE, int64_t, int64_t*, DWORD);
+    typedef unsigned short WORD;
+    typedef struct _STARTUPINFOW {
+        DWORD cb;
+        wchar_t* lpReserved;
+        wchar_t* lpDesktop;
+        wchar_t* lpTitle;
+        DWORD dwX;
+        DWORD dwY;
+        DWORD dwXSize;
+        DWORD dwYSize;
+        DWORD dwXCountChars;
+        DWORD dwYCountChars;
+        DWORD dwFillAttribute;
+        DWORD dwFlags;
+        WORD wShowWindow;
+        WORD cbReserved2;
+        BYTE* lpReserved2;
+        HANDLE hStdInput;
+        HANDLE hStdOutput;
+        HANDLE hStdError;
+    } STARTUPINFOW;
+    typedef struct _PROCESS_INFORMATION {
+        HANDLE hProcess;
+        HANDLE hThread;
+        DWORD dwProcessId;
+        DWORD dwThreadId;
+    } PROCESS_INFORMATION;
+    DWORD GetModuleFileNameW(HINSTANCE, wchar_t*, DWORD);
+    BOOL CreateProcessW(LPCWSTR, wchar_t*, void*, void*, BOOL, DWORD, void*, LPCWSTR, STARTUPINFOW*, PROCESS_INFORMATION*);
+    DWORD WaitForSingleObject(HANDLE, DWORD);
+    BOOL GetExitCodeProcess(HANDLE, DWORD*);
     typedef LRESULT (*WNDPROC)(HWND, UINT, WPARAM, LPARAM);
     typedef struct tagWNDCLASSEXA {
         UINT cbSize;
@@ -285,68 +315,6 @@ local function basename(p)
     return p:match("([^/]+)$") or p
 end
 
-local function output_directory(output)
-    if not output then return nil end
-    local settings = obs.obs_output_get_settings(output)
-    if not settings then return nil end
-    local dir = obs.obs_data_get_string(settings, "directory")
-    obs.obs_data_release(settings)
-    if dir == "" then return nil end
-    return dir
-end
-
-local function replay_directory()
-    local out = obs.obs_frontend_get_replay_buffer_output()
-    if not out then return nil end
-    local dir = output_directory(out)
-    obs.obs_output_release(out)
-    return dir
-end
-
-local function recording_directory()
-    local out = obs.obs_frontend_get_recording_output()
-    if not out then return nil end
-    local dir = output_directory(out)
-    obs.obs_output_release(out)
-    return dir
-end
-
-local function profile_recording_directory()
-    if not obs.obs_frontend_get_profile_config or not obs.config_get_string then return nil end
-    local config = obs.obs_frontend_get_profile_config()
-    if not config then return nil end
-    local mode = obs.config_get_string(config, "Output", "Mode") or ""
-    local dir = nil
-    if mode:lower() == "advanced" then
-        local rt = obs.config_get_string(config, "AdvOut", "RecType") or ""
-        if rt ~= "Standard" then
-            dir = obs.config_get_string(config, "AdvOut", "FFFilePath")
-        else
-            dir = obs.config_get_string(config, "AdvOut", "RecFilePath")
-        end
-    else
-        dir = obs.config_get_string(config, "SimpleOutput", "FilePath")
-    end
-    if dir == "" then dir = nil end
-    return dir
-end
-
-local function root_folder_basename(media_type, file_path)
-    local dir = nil
-    if media_type == "screenshot" then
-        dir = profile_recording_directory() or recording_directory()
-    elseif media_type == "recording" then
-        dir = recording_directory()
-    else
-        dir = replay_directory()
-    end
-    if not dir or dir == "" then
-        dir = dirname(file_path)
-    end
-    dir = normalize_slashes(dir):gsub("/+$", "")
-    return basename(dir)
-end
-
 local function replay_max_duration()
     local out = obs.obs_frontend_get_replay_buffer_output()
     if not out then return nil end
@@ -464,141 +432,31 @@ local function image_resolution(path)
     return nil
 end
 
-local MKV_SCAN_MAX = 524288
-local VIDEO_DURATION_MIN = 0.2
-local VIDEO_DURATION_MAX = 86400
-
-local function video_duration_sec(d)
-    if not d or d ~= d or d <= VIDEO_DURATION_MIN or d > VIDEO_DURATION_MAX then return nil end
-    return d
+local function obs_directory()
+    local module = kernel32.GetModuleHandleA("obs.dll")
+    if module == nil then return nil end
+    local path = ffi.new("wchar_t[32768]")
+    local n = kernel32.GetModuleFileNameW(module, path, 32768)
+    if n == 0 or n >= 32768 then return nil end
+    for i = n-1, 0, -1 do
+        if path[i] == 92 or path[i] == 47 then
+            path[i] = 0
+            return path
+        end
+    end
 end
 
-local function mp4_video_duration(path)
-    local w = wide(path)
-    if not w then return nil end
-    local h = kernel32.CreateFileW(w, GENERIC_READ, FILE_SHARE_READ, nil, OPEN_EXISTING, 0, nil)
-    if h == nil or h == ffi.cast("HANDLE", -1) or h == ffi.cast("HANDLE", 0) then return nil end
-    local result
-    local ok, err = pcall(function()
-        local newpos = ffi.new("int64_t[1]")
-        local function read_at(off, buf, nbytes)
-            if kernel32.SetFilePointerEx(h, off, newpos, 0) == 0 then return false end
-            local got = ffi.new("DWORD[1]")
-            if kernel32.ReadFile(h, buf, nbytes, got, nil) == 0 then return false end
-            return got[0] == nbytes
-        end
-        local function u32be(b, o)
-            return b[o] * 16777216 + b[o + 1] * 65536 + b[o + 2] * 256 + b[o + 3]
-        end
-        local function u64be(b, o)
-            return u32be(b, o) * 4294967296 + u32be(b, o + 4)
-        end
-        local pos = 0
-        while true do
-            local hdr = ffi.new("unsigned char[8]")
-            if not read_at(pos, hdr, 8) then break end
-            local size = u32be(hdr, 0)
-            local tag = ffi.string(hdr + 4, 4)
-            if size == 1 then
-                local ext = ffi.new("unsigned char[8]")
-                if not read_at(pos + 8, ext, 8) then break end
-                size = u64be(ext, 0)
-            end
-            if size == 0 then size = 8 end
-            if tag == "moov" then
-                local cpos = pos + 8
-                while true do
-                    local chdr = ffi.new("unsigned char[8]")
-                    if not read_at(cpos, chdr, 8) then break end
-                    local csize = u32be(chdr, 0)
-                    local ctag = ffi.string(chdr + 4, 4)
-                    if csize == 0 then csize = 8 end
-                    if ctag == "mvhd" then
-                        local v = ffi.new("unsigned char[40]")
-                        if read_at(cpos + 8, v, 40) then
-                            local ts, dur
-                            if v[0] == 1 then
-                                ts = u32be(v, 20)
-                                dur = u64be(v, 24)
-                            else
-                                ts = u32be(v, 12)
-                                dur = u32be(v, 16)
-                            end
-                            if ts and ts > 0 and dur and dur > 0 then
-                                result = video_duration_sec(dur / ts)
-                            end
-                        end
-                        break
-                    end
-                    cpos = cpos + csize
-                end
-                break
-            end
-            if size <= 0 then break end
-            pos = pos + size
-        end
-    end)
-    kernel32.CloseHandle(h)
-    if not ok then
-        return nil
-    end
-    return result
-end
-
-local function mkv_video_duration(path)
-    local buf, n = read_file_header(path, MKV_SCAN_MAX)
-    if not buf or not n or n < 32 then return nil end
-    local timescale = 1000000
-    local dur_units = nil
-    for i = 0, n - 11 do
-        if buf[i] == 0x2A and buf[i + 1] == 0xD7 and buf[i + 2] == 0xB1 then
-            if buf[i + 3] == 0x83 then
-                local ts = buf[i + 4] * 65536 + buf[i + 5] * 256 + buf[i + 6]
-                if ts > 0 then timescale = ts end
-            end
-        elseif buf[i] == 0x44 and buf[i + 1] == 0x89 and (buf[i + 2] == 0x84 or buf[i + 2] == 0x88) then
-            if buf[i + 2] == 0x84 then
-                local fbuf = ffi.new("unsigned char[4]", { buf[i + 6], buf[i + 5], buf[i + 4], buf[i + 3] })
-                local val = tonumber(ffi.cast("float*", fbuf)[0])
-                if val and val == val and val > 0 then
-                    dur_units = val
-                end
-            else
-                local fbuf = ffi.new("unsigned char[8]", {
-                    buf[i + 10], buf[i + 9], buf[i + 8], buf[i + 7],
-                    buf[i + 6], buf[i + 5], buf[i + 4], buf[i + 3]
-                })
-                local val = tonumber(ffi.cast("double*", fbuf)[0])
-                if val and val == val and val > 0 then
-                    dur_units = val
-                end
-            end
-        end
-        if dur_units then break end
-    end
-    if not dur_units then return nil end
-    return video_duration_sec(dur_units * timescale / 1000000000)
-end
-
-local function video_duration(path)
-    if not path or path == "" then return nil end
-    local ext = (path:match("%.([%w]+)$") or ""):lower()
-    if ext == "mp4" or ext == "mov" or ext == "m4v" or ext == "m4a" then
-        return mp4_video_duration(path)
-    elseif ext == "mkv" or ext == "webm" then
-        return mkv_video_duration(path)
-    elseif ext == "m3u8" then
-        local buf, n = read_file_header(path, 262144)
-        if not buf then return nil end
-        local playlist = ffi.string(buf, n)
-        if not playlist:find("#EXT-X-ENDLIST", 1, true) then return nil end
-        local seconds = 0
-        for value in playlist:gmatch("#EXTINF:([%d%.]+)") do
-            seconds = seconds + (tonumber(value) or 0)
-        end
-        if seconds > 0 then return math.floor(seconds + 0.5) end
-    end
-    return nil
+local function start_probe(path)
+    if kernel32.GetModuleHandleA("avformat-62.dll") == nil then return end
+    local dir = obs_directory()
+    if not dir or path:find('"',1,true) then return end
+    local exe = (script_path():match("(.*[/\\])") or "") .. "MediaInfo.exe"
+    local si, pi = ffi.new("STARTUPINFOW"), ffi.new("PROCESS_INFORMATION")
+    si.cb = ffi.sizeof(si)
+    if kernel32.CreateProcessW(wide(exe), wide('"' .. exe .. '" "' .. path .. '"'),
+        nil, nil, 0, 0x08000000, nil, dir, si, pi) == 0 then return end
+    kernel32.CloseHandle(pi.hThread)
+    return pi.hProcess
 end
 
 local function fmt_num(v)
@@ -701,7 +559,18 @@ local function sfo_moved_read_new()
                 ffi.copy(ibuf, slot + 12 + plen, ilen)
                 info = ffi.string(ibuf, ilen)
             end
-            events[#events + 1] = {path = path, info = info, status = status}
+            local target
+            local room = SFO_MOVED_PAYLOAD_MAX - plen - ilen
+            if room >= 4 then
+                local extra = slot + 12 + plen + ilen
+                local len = ffi.new("uint32_t[1]")
+                ffi.copy(len, extra, 4)
+                if len[0] > 0 and len[0] <= room - 4 then
+                    local candidate = ffi.string(extra + 4, len[0])
+                    if basename(dirname(candidate)) == info then target = candidate end
+                end
+            end
+            events[#events + 1] = {path = path, target = target, info = info, status = status}
         end
         rs = rs + 1
     end
@@ -1211,7 +1080,26 @@ local function advance_queue()
     if STATE.exiting then return end
     if STATE.active_alert ~= nil then return end
     if #STATE.alert_queue == 0 then return end
-    local item = table.remove(STATE.alert_queue, 1)
+    local item = STATE.alert_queue[1]
+    if type(item.meta) == "table" then
+        local m = item.meta
+        if not m.started then
+            m.started = true
+            m.proc = start_probe(m.path)
+        end
+        local duration = m.fallback
+        if m.proc ~= nil then
+            if kernel32.WaitForSingleObject(m.proc, 0) == 258 then return end
+            local code = ffi.new("DWORD[1]")
+            if kernel32.GetExitCodeProcess(m.proc, code) ~= 0 and code[0] > 0 and code[0] < 2000000000 then
+                duration = math.floor(code[0]/1000 + 0.5)
+            end
+            kernel32.CloseHandle(m.proc)
+            m.proc = nil
+        end
+        item.meta = build_meta(m.path, duration, nil)
+    end
+    table.remove(STATE.alert_queue, 1)
     STATE.heading_text = item.title
     STATE.body_text = item.body
     STATE.meta_text = item.meta or ""
@@ -1311,14 +1199,12 @@ local function body_saved_to(folder)
 end
 
 local function meta_for_media(media_type, path, nominal)
+    if not CONFIG.visual_enabled or not CONFIG.show_meta_line then return "" end
     if media_type == "screenshot" then
         return build_meta(path, nil, image_resolution(path))
-    elseif media_type == "replay" then
-        return build_meta(path, video_duration(path) or replay_max_duration() or nominal, nil)
-    elseif media_type == "clip_bpr" then
-        return build_meta(path, video_duration(path) or nominal, nil)
     end
-    return build_meta(path, video_duration(path), nil)
+    if media_type == "replay" then nominal = nominal or replay_max_duration() end
+    return {path=path, fallback=nominal}
 end
 
 local function meta_for_final(pending, final_path)
@@ -1331,6 +1217,7 @@ local function enqueue_pending(title, path, media_type, nominal)
 end
 
 local function pending_moved_target(ev)
+    if ev.status == 1 and ev.target then return ev.target end
     if ev.status == 1 then
         local dir = dirname(ev.path)
         if dir and ev.info and ev.info ~= "" and basename(dir) ~= ev.info then
@@ -1347,7 +1234,7 @@ local function handle_obs_event(kind, path, media_type)
     if sfo.live and sfo.enabled then
         enqueue_pending(kind, path, media_type, nil)
     else
-        local folder = root_folder_basename(media_type, path)
+        local folder = basename(dirname(path))
         enqueue_alert(kind, body_saved_to(folder), meta_for_media(media_type, path, nil))
     end
 end
@@ -1373,7 +1260,7 @@ local function resolve_pending_if_sfo_down()
     local sfo = sfo_status_read()
     if sfo.live and sfo.enabled then return end
     for path, info in pairs(STATE.pending) do
-        local folder = root_folder_basename(info.media_type or "replay", path)
+        local folder = basename(dirname(path))
         enqueue_alert(info.title, body_saved_to(folder), meta_for_final(info, path))
     end
     STATE.pending = {}
@@ -1410,7 +1297,7 @@ local function process_bpr_notify_events()
         if sfo.live and sfo.enabled then
             enqueue_pending(title, normalize_slashes(ev.path), "clip_bpr", ev.duration)
         else
-            local folder = root_folder_basename("replay", ev.path)
+            local folder = basename(dirname(ev.path))
             enqueue_alert(title, body_saved_to(folder), meta_for_media("clip_bpr", ev.path, ev.duration))
         end
     end
@@ -1421,7 +1308,7 @@ local function process_efc_notify_events()
     for _, ev in ipairs(events) do
         local title = getString("CompressionComplete")
         local folder = basename(dirname(ev.path))
-        enqueue_alert(title, body_saved_to(folder), build_meta(ev.path, video_duration(ev.path), nil))
+        enqueue_alert(title, body_saved_to(folder), meta_for_media("compressed", ev.path))
     end
 end
 
@@ -1586,6 +1473,9 @@ function script_unload()
     STATE.popup_class_atom = nil
     STATE.popup_hinstance = nil
     STATE.pending = {}
+    for _, item in ipairs(STATE.alert_queue) do
+        if type(item.meta) == "table" and item.meta.proc then kernel32.CloseHandle(item.meta.proc) end
+    end
     STATE.alert_queue = {}
     STATE.active_alert = nil
     pcall(clear_sound_cache, true)

@@ -239,7 +239,7 @@ local function finish_uncloak()
     set_window_cloaked(hwnd, false)
     focus_obs_window(hwnd)
     if open_scripts and script_window_enabled then
-        open_scripts_menu()
+        open_scripts_menu(hwnd)
     end
 end
 
@@ -308,16 +308,26 @@ local function press_key(vk)
     user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
 end
 
-open_scripts_menu = function()
+local function obs_has_focus()
+    local hwnd = user32.GetForegroundWindow()
+    if not is_valid_hwnd(hwnd) then return false end
+    local pid = ffi.new("DWORD[1]")
+    user32.GetWindowThreadProcessId(hwnd, pid)
+    return pid[0] == MY_PID
+end
+
+open_scripts_menu = function(hwnd)
+    if user32.GetForegroundWindow() ~= hwnd or not is_obs_main_window(hwnd) then return end
     local down_presses = 5
     user32.keybd_event(VK_MENU, 0, 0, 0)
     user32.keybd_event(VK_T, 0, 0, 0)
     user32.keybd_event(VK_T, 0, KEYEVENTF_KEYUP, 0)
     user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
     for i = 1, down_presses do
+        if not obs_has_focus() then return end
         press_key(VK_DOWN)
     end
-    press_key(VK_RETURN)
+    if obs_has_focus() then press_key(VK_RETURN) end
 end
 
 local function toggle_obs_ui(pressed)

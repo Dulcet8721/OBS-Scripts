@@ -291,7 +291,7 @@ local function build_ffmpeg_cmd(in_path, out_path, crf, hwaccel, res_enabled, re
     if fps_enabled and fps_rate then
         fps_arg = " -r " .. fps_rate
     end
-    return string.format('"%s" -y%s -i "%s"%s%s -c:v libx264 -crf %d -preset veryfast -pix_fmt yuv420p -x264-params "bframes=2" -movflags +faststart -c:a copy "%s"', clean_ffmpeg, decoder_arg, clean_input, vf_arg, fps_arg, crf, clean_output)
+    return string.format('"%s" -y%s -i "%s"%s%s -map 0:v:0 -map 0:a? -c:v libx264 -crf %d -preset veryfast -pix_fmt yuv420p -x264-params "bframes=2" -movflags +faststart -c:a copy "%s"', clean_ffmpeg, decoder_arg, clean_input, vf_arg, fps_arg, crf, clean_output)
 end
 
 local function efc_notify_open()

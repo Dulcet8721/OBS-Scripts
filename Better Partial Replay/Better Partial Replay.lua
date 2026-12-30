@@ -194,6 +194,7 @@ bool obs_data_get_bool(obs_data_t *data, const char *name);
 void obs_data_release(obs_data_t *data);
 
 bool obs_initialized(void);
+float obs_get_video_hdr_nominal_peak_level(void);
 bool obs_get_video_info(void *info);
 video_t *obs_get_video(void);
 audio_t *obs_get_audio(void);
@@ -218,6 +219,7 @@ typedef struct {
     int slot, seconds, protect, audio_count;
     int width, height, fpsNum, fpsDen, bitrate, primaries, transfer, colorspace, range, chromaLocation;
     uint32_t codecTag;
+    int peak;
     BprAudio audio[6];
     const uint8_t *extra[7];
     uint32_t size[7];
@@ -232,7 +234,8 @@ const char *bpr_init(size_t request, size_t result, size_t audio);
 void *bpr_callback(void);
 void *bpr_create(int64_t max_time, int64_t max_size);
 int bpr_request(void *engine, const BprRequest *q);
-void bpr_native(void *engine, int64_t press, int saved);
+void *obs_output_get_signal_handler(obs_output_t *output);
+void bpr_watch(void *engine, void *handler, int enable);
 int bpr_poll(void *engine, BprResult *out);
 void bpr_stop(void *engine);
 int bpr_finished(void *engine, int wait);
@@ -502,7 +505,7 @@ function M.describe_streams(out)
   elseif cs == 3 then
     primaries, transfer, space = 1, 13, 1
   elseif cs == 4 or cs == 5 then
-    return nil, "hdr-unsupported"
+    primaries, transfer, space = 9, cs == 4 and 16 or 18, 9
   else
     return nil, "colorspace-" .. tostring(cs)
   end
@@ -533,6 +536,7 @@ function M.describe_streams(out)
     range = range,
     chromaLocation = chroma,
     codecTag = R.encoder_codec_tag(venc),
+    peak = cs == 4 and math.floor(obs.obs_get_video_hdr_nominal_peak_level()) or cs == 5 and 1000 or 0,
   }
 
   local channels = tonumber(obs.audio_output_get_channels(obs.obs_get_audio())) or 0
@@ -673,7 +677,11 @@ function M.build_output_paths(out, dur, slot, container)
     end
   end
   if filename == nil or filename == "" then return nil, "filename-generate-failed" end
-  filename = filename:match("([^/\\]+)$") or filename
+  filename = filename:gsub("\\", "/")
+  if filename:find(":", 1, true) or filename:sub(1,1) == "/" then return nil, "absolute-path" end
+  for part in filename:gmatch("[^/]+") do
+    if part:match("^[%. ]+$") then return nil, "invalid-path" end
+  end
   local last = dir:sub(-1)
   if last ~= "/" and last ~= "\\" then dir = dir .. "/" end
   return dir .. filename
@@ -698,6 +706,7 @@ function M.submit(engine, streams, path, slot, seconds, press)
                       "colorspace","range","chromaLocation","codecTag"}) do
     q[k] = v[k]
   end
+  q.peak = v.peak or 0
   q.audio_count = #streams.audio
   for i = 0, #streams.audio do
     local track = i == 0 and v or streams.audio[i]
@@ -756,6 +765,7 @@ function M.detach()
   local a = M.active
   if not a then return end
   M.C_obs.obs_output_remove_packet_callback(a.out, M.bridge_cb, a.engine)
+  M.C_bridge.bpr_watch(a.engine, a.handler, 0)
   M.active = nil
   M.C_bridge.bpr_stop(a.engine)
   M.retiring[#M.retiring+1] = a
@@ -792,6 +802,8 @@ function M.check_state()
     return
   end
   local a = {engine=engine, out=out, result=ffi.new("BprResult")}
+  a.handler = M.C_obs.obs_output_get_signal_handler(out)
+  M.C_bridge.bpr_watch(engine, a.handler, 1)
   M.C_obs.obs_output_add_packet_callback(out,M.bridge_cb,engine)
   M.active = a
 end
@@ -887,10 +899,6 @@ function M.on_frontend_event(event)
     M.detach()
   elseif event == OBS.OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED then
     M.state_check_accum = 1
-  elseif M.active and event == OBS.OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVING then
-    M.C_bridge.bpr_native(M.active.engine, M.now_us(), 0)
-  elseif M.active and event == OBS.OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED then
-    M.C_bridge.bpr_native(M.active.engine, M.now_us(), 1)
   end
 end
 
@@ -1040,6 +1048,7 @@ function M.init()
   local ok, err = pcall(function()
     local issue = bridge_lib.bpr_init(ffi.sizeof("BprRequest"),ffi.sizeof("BprResult"),ffi.sizeof("BprAudio"))
     if issue ~= nil then error(ffi.string(issue)) end
+    assert(bridge_lib.bpr_watch ~= nil)
     M.bridge_cb = ffi.cast("rbp_packet_cb_t", bridge_lib.bpr_callback())
   end)
   if not ok then table.insert(M.init_errors,tostring(err)) end

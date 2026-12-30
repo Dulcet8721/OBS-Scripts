@@ -25,6 +25,7 @@ typedef struct {
     int slot, seconds, protect, audio_count;
     int width, height, fpsNum, fpsDen, bitrate, primaries, transfer, colorspace, range, chromaLocation;
     uint32_t codecTag;
+    int peak;
     BprAudio audio[6];
     const uint8_t *extra[7];
     uint32_t size[7];
@@ -63,6 +64,7 @@ typedef struct {
     Queue requests, writes, results;
     unsigned epoch, jobs, saved;
     Interval history[HISTORY];
+    _Atomic int64_t last_video_sys;
     int64_t native_pending;
 } Engine;
 
@@ -106,6 +108,7 @@ static void receive(void *out, Packet *p, void *time, void *data)
     (void)out; (void)time;
     Engine *e = data;
     if (!p || !p->data || !p->size) return;
+    if (p->type == VIDEO) atomic_store_explicit(&e->last_video_sys, p->sys_dts_usec, memory_order_relaxed);
     unsigned t = e->tail, depth = t - e->head;
     if (depth >= QSIZE) { ++e->dropped; return; }
     obs_encoder_packet_ref(&e->input[t % QSIZE], p);
@@ -268,15 +271,34 @@ static void remember(Engine *e, int64_t start, int64_t end)
     e->saved = n;
 }
 
-API void bpr_native(Engine *e, int64_t press, int saved)
+static void native_saving(void *data, void *params)
 {
+    (void)params;
+    Engine *e = data;
     EnterCriticalSection(&e->lock);
-    if (!saved) e->native_pending = press;
-    else if (e->native_pending) {
+    e->native_pending = atomic_load_explicit(&e->last_video_sys, memory_order_relaxed);
+    LeaveCriticalSection(&e->lock);
+}
+
+static void native_saved(void *data, void *params)
+{
+    (void)params;
+    Engine *e = data;
+    EnterCriticalSection(&e->lock);
+    if (e->native_pending) {
         remember(e,e->native_pending - e->max_time,e->native_pending);
         e->native_pending = 0;
     }
     LeaveCriticalSection(&e->lock);
+}
+
+API void bpr_watch(Engine *e, void *handler, int enable)
+{
+    if (!handler) return;
+    void (*watch)(void *, const char *, SignalCallback, void *) =
+        enable ? signal_handler_connect : signal_handler_disconnect;
+    watch(handler, "saving", native_saving, e);
+    watch(handler, "saved", native_saved, e);
 }
 
 static unsigned select_start(Engine *e, Job *j)
@@ -324,6 +346,12 @@ static bool reserve_output(Job *j, char *media)
     char *path = j->result.path;
     const char *src = j->req.path, *ext = strrchr(src,'.');
     if (!ext) return false;
+    const char *slash = strrchr(src,'/');
+    if (slash && slash > src) {
+        char dir[2048];
+        snprintf(dir,sizeof(dir),"%.*s",(int)(slash-src),src);
+        if (!os_file_exists(dir)) os_mkdirs(dir);
+    }
     bool hls = !strcmp(j->req.muxer,"hls");
     for (int n=1; n<=10000; ++n) {
         int len = n == 1 ? snprintf(path,2048,"%s",src) :
@@ -342,6 +370,38 @@ static bool reserve_output(Job *j, char *media)
         if (ret < 0) return false;
     }
     return false;
+}
+
+typedef struct {
+    uint8_t *data;
+    size_t size;
+    int type;
+} PacketSideData;
+
+typedef struct {
+    AVRational rgb[3][2], white[2], minimum, maximum;
+    int has_primaries, has_luminance;
+} MasteringDisplay;
+
+static bool set_hdr(AVCodecParameters *p, int peak)
+{
+    enum { MASTERING_DISPLAY = 20, CONTENT_LIGHT = 22 };
+    PacketSideData *side = av_packet_side_data_new(&p->coded_side_data,
+        &p->nb_coded_side_data, CONTENT_LIGHT, 2*sizeof(uint32_t), 0);
+    if (!side) return false;
+    uint32_t *light = (uint32_t *)side->data;
+    light[0] = light[1] = peak;
+    side = av_packet_side_data_new(&p->coded_side_data,
+        &p->nb_coded_side_data, MASTERING_DISPLAY, sizeof(MasteringDisplay), 0);
+    if (!side) return false;
+    MasteringDisplay display = {
+        .rgb = {{{17,25},{8,25}},{{53,200},{69,100}},{{3,20},{3,50}}},
+        .white = {{3127,10000},{329,1000}},
+        .minimum = {0,1}, .maximum = {peak,1},
+        .has_primaries = 1, .has_luminance = 1
+    };
+    memcpy(side->data,&display,sizeof(display));
+    return true;
 }
 
 static bool add_stream(AVFormatContext *ctx, BprRequest *q, int i, AVRational *tb)
@@ -368,6 +428,7 @@ static bool add_stream(AVFormatContext *ctx, BprRequest *q, int i, AVRational *t
         p->color_space = q->colorspace;
         p->color_range = q->range;
         p->chroma_location = q->chromaLocation;
+        if (q->peak > 0 && !set_hdr(p,q->peak)) return false;
         s->time_base = (AVRational){q->fpsDen,q->fpsNum};
         s->avg_frame_rate = (AVRational){q->fpsNum,q->fpsDen};
     } else {

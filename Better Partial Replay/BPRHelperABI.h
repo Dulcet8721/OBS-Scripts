@@ -143,6 +143,11 @@ struct AVCodecDescriptor {
 static void (*obs_encoder_packet_ref)(Packet *dst, Packet *src);
 static void (*obs_encoder_packet_release)(Packet *pkt);
 static uint64_t (*os_gettime_ns)(void);
+typedef void (*SignalCallback)(void *, void *);
+static void (*signal_handler_connect)(void *, const char *, SignalCallback, void *);
+static void (*signal_handler_disconnect)(void *, const char *, SignalCallback, void *);
+static int (*os_mkdirs)(const char *path);
+static void *(*av_packet_side_data_new)(void **data, int *count, int type, size_t size, int flags);
 static int (*os_unlink)(const char *path);
 static bool (*os_file_exists)(const char *path);
 static int (*avformat_alloc_output_context2)(AVFormatContext **ctx, const AVOutputFormat *oformat, const char *format_name, const char *filename);
@@ -174,6 +179,9 @@ static const char *resolve_libraries(void)
     RESOLVE(obs_encoder_packet_ref);
     RESOLVE(obs_encoder_packet_release);
     RESOLVE(os_gettime_ns);
+    RESOLVE(signal_handler_connect);
+    RESOLVE(signal_handler_disconnect);
+    RESOLVE(os_mkdirs);
     RESOLVE(os_unlink);
     RESOLVE(os_file_exists);
     lib = GetModuleHandleA("avformat-62.dll");
@@ -189,6 +197,7 @@ static const char *resolve_libraries(void)
     lib = GetModuleHandleA("avcodec-62.dll");
     if (!lib) return "avcodec-62.dll";
     RESOLVE(avcodec_descriptor_get_by_name);
+    RESOLVE(av_packet_side_data_new);
     RESOLVE(av_packet_alloc);
     RESOLVE(av_packet_free);
     lib = GetModuleHandleA("avutil-60.dll");

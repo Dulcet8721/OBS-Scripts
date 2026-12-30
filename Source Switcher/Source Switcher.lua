@@ -684,6 +684,7 @@ local function init_blacklist_items()
 end
 
 local function refresh_switcher()
+    cancel_display_check()
     current_scene_name_cache = get_current_scene_name() or ""
     current_scene_uuid_cache = get_current_scene_uuid() or ""
     local scene_blacklisted = is_current_scene_blacklisted()
@@ -701,7 +702,6 @@ local function refresh_switcher()
     is_captured = false
 
     if not switcher_active then
-        cancel_display_check()
         init_blacklist_items()
         update_blacklist_active()
         apply_visibility_state()
@@ -729,24 +729,6 @@ local function refresh_switcher()
     end
     update_blacklist_active()
     apply_visibility_state()
-end
-
-local function perform_display_check(item, hide_back)
-    local source = obs.obs_sceneitem_get_source(item)
-    if source == nil then
-        if hide_back then obs.obs_sceneitem_set_visible(item, false) end
-        return
-    end
-    local width = obs.obs_source_get_width(source)
-    local height = obs.obs_source_get_height(source)
-    if width == 0 or height == 0 then
-        if obs.obs_frontend_open_source_properties ~= nil then
-            obs.obs_frontend_open_source_properties(source)
-        end
-    end
-    if hide_back then
-        obs.obs_sceneitem_set_visible(item, false)
-    end
 end
 
 local function release_pending_item(pending)
@@ -810,6 +792,7 @@ local function tick_display_check()
     end
     if pending.restore_hidden then
         obs.obs_sceneitem_set_visible(item, false)
+        if active then pending_visibility_check = true end
     end
     release_pending_item(pending)
 end
