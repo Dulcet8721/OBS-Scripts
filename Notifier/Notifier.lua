@@ -1217,8 +1217,8 @@ local function enqueue_pending(title, path, media_type, nominal)
 end
 
 local function pending_moved_target(ev)
-    if ev.status == 1 and ev.target then return ev.target end
-    if ev.status == 1 then
+    if ev.status == 1 or ev.status == 2 then
+        if ev.target then return ev.target end
         local dir = dirname(ev.path)
         if dir and ev.info and ev.info ~= "" and basename(dir) ~= ev.info then
             return dir .. "/" .. ev.info .. "/" .. basename(ev.path)
@@ -1271,7 +1271,10 @@ local function process_sfo_moved_events()
     for _, ev in ipairs(events) do
         local key = normalize_slashes(ev.path)
         local pending = STATE.pending[key]
-        if pending then
+        if ev.status == 2 then
+            local path = pending_moved_target(ev)
+            enqueue_alert(title_for_recording(), body_saved_to(ev.info), meta_for_media("recording", path))
+        elseif pending then
             local body
             if ev.status == 1 then
                 body = body_saved_to(ev.info)

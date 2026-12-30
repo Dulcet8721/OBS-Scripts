@@ -23,7 +23,7 @@ local MOVED_SLOT = 2048
 local MOVED_SLOTS = 128
 local MOVED_TOTAL = MOVED_HEADER + MOVED_SLOT * MOVED_SLOTS
 local MOVED_PAYLOAD_MAX = MOVED_SLOT - 12
-local CONFIG = {enabled = true,auto_split = false}
+local CONFIG = {enabled = true, auto_split = false, notify_split = false}
 
 local STATE = {
     queue = {},
@@ -834,12 +834,16 @@ local function rescan_sources()
     refresh_focus_now()
 end
 
-local function queue_file(path, media_type, context)
+local function queue_file(path, media_type, context, notify_split)
     if not CONFIG.enabled or not path or path == "" then return false end
     path = normalize_slashes(path)
     if STATE.seen[path] then return false end
     STATE.seen[path] = true
-    STATE.queue[#STATE.queue + 1] = {path = path, media_type = media_type, context = context, deadline = now_ms() + MOVE_DEADLINE_MS, retry_at = 0}
+    STATE.queue[#STATE.queue + 1] = {
+        path = path, media_type = media_type, context = context,
+        deadline = now_ms() + MOVE_DEADLINE_MS, retry_at = 0,
+        moved_status = notify_split and 2 or 1
+    }
     return true
 end
 
@@ -897,7 +901,7 @@ local function process_file(job)
     local target_directory = base .. "/" .. folder
     if not is_file_unlocked(path) then return false end
     if path_is_inside(path, target_directory) then
-        moved_write(path, folder, 1, path)
+        moved_write(path, folder, job.moved_status, path)
         return true
     end
     if not file_exists(target_directory) then
@@ -909,11 +913,11 @@ local function process_file(job)
     local target = uniquify_path(target_directory .. "/" .. basename(path))
     local result = obs.os_rename(path, target)
     if result == 0 then
-        moved_write(path, folder, 1, target)
+        moved_write(path, folder, job.moved_status, target)
         return true
     end
     if not file_exists(path) then
-        moved_write(path, folder, 1, target)
+        moved_write(path, folder, job.moved_status, target)
         return true
     end
     return false
@@ -1088,7 +1092,9 @@ on_recording_file_changed = function(calldata)
         end
         local previous = STATE.current_recording_file
         if previous and previous ~= "" and previous ~= next_file then
-            queue_file(previous, "recording", recording_file_context(dirname(previous)))
+            local notify = CONFIG.notify_split and split_active() and STATE.split_requested ~= nil
+                and next_file and next_file ~= ""
+            queue_file(previous, "recording", recording_file_context(dirname(previous)), notify)
         end
         STATE.current_recording_file = next_file
         if next_file and next_file ~= "" and next_file ~= previous and split_active() then
@@ -1217,6 +1223,7 @@ local function read_settings(settings)
     if not settings then return end
     CONFIG.enabled = obs.obs_data_get_bool(settings, "enabled")
     CONFIG.auto_split = obs.obs_data_get_bool(settings, "auto_split")
+    CONFIG.notify_split = obs.obs_data_get_bool(settings, "notify_split")
 end
 
 function script_description()
@@ -1227,6 +1234,7 @@ end
 function script_defaults(settings)
     obs.obs_data_set_default_bool(settings, "enabled", true)
     obs.obs_data_set_default_bool(settings, "auto_split", false)
+    obs.obs_data_set_default_bool(settings, "notify_split", false)
 end
 
 function script_properties()
@@ -1234,8 +1242,8 @@ function script_properties()
     local props = obs.obs_properties_create()
     local m = obs.obs_properties_create()
     obs.obs_properties_add_bool(m, "enabled", getString("EnableSorting"))
-    local split = obs.obs_properties_add_bool(m, "auto_split", getString("AutoSplit"))
-    obs.obs_property_set_long_description(split, getString("AutoSplitHint"))
+    obs.obs_properties_add_bool(m, "auto_split", getString("AutoSplit"))
+    obs.obs_properties_add_bool(m, "notify_split", getString("NotifySplit"))
     obs.obs_properties_add_group(props, "group_management", getString("GroupManagement"), obs.OBS_GROUP_NORMAL, m)
     return props
 end
@@ -1301,6 +1309,7 @@ end
 function script_save(settings)
     obs.obs_data_set_bool(settings, "enabled", CONFIG.enabled)
     obs.obs_data_set_bool(settings, "auto_split", CONFIG.auto_split)
+    obs.obs_data_set_bool(settings, "notify_split", CONFIG.notify_split)
 end
 
 function script_tick(seconds)

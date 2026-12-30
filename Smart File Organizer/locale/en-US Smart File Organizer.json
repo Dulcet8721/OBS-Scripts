@@ -3,6 +3,6 @@
   "GroupManagement": "File organization management",
   "EnableSorting": "Enable sorting",
   "AutoSplit": "Auto-split recording on focus change",
-  "AutoSplitHint": "Applies from the next recording. When automatic file splitting is enabled in OBS, the script only sorts files.",
+  "NotifySplit": "Notify when a segment is saved on focus change (Notifier)",
   "DesktopFolderName": "Desktop"
 }
