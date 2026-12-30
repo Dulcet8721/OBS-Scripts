@@ -23,6 +23,7 @@
     X(avfilter_graph_free) \
     X(avfilter_link)
 #define AVUTIL_API(X) \
+    X(av_buffer_unref) \
     X(av_calloc) \
     X(av_dict_copy) \
     X(av_dict_free) \
@@ -58,6 +59,8 @@
     X(avio_closep) \
     X(avio_open)
 #define AVCODEC_API(X) \
+    X(av_codec_iterate) \
+    X(av_codec_is_decoder) \
     X(av_packet_alloc) \
     X(av_packet_free) \
     X(av_packet_rescale_ts) \
@@ -128,25 +131,42 @@ static int open_decoder(Job *j, int hardware)
     int index = ff.av_find_best_stream(j->in, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
     if (index < 0) return -1;
     j->video = j->in->streams[index];
-    AVCodecContext *dec = j->dec = ff.avcodec_alloc_context3(codec);
-    if (!dec || ff.avcodec_parameters_to_context(dec, j->video->codecpar) < 0) return -1;
-    dec->pkt_timebase = j->video->time_base;
+    AVCodecContext *dec = NULL;
     j->hw_format = AV_PIX_FMT_NONE;
     if (hardware) {
-        const AVCodecHWConfig *cfg;
-        for (int i = 0; (cfg = ff.avcodec_get_hw_config(codec, i)); ++i) {
-            if (!(cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) continue;
-            if (cfg->device_type != AV_HWDEVICE_TYPE_D3D11VA &&
-                cfg->device_type != AV_HWDEVICE_TYPE_CUDA &&
-                cfg->device_type != AV_HWDEVICE_TYPE_DXVA2) continue;
-            if (ff.av_hwdevice_ctx_create(&dec->hw_device_ctx, cfg->device_type, NULL, NULL, 0) < 0)
-                continue;
-            j->hw_format = cfg->pix_fmt;
-            dec->opaque = j;
-            dec->get_format = choose_format;
-            break;
+        const enum AVHWDeviceType devices[] = {
+            AV_HWDEVICE_TYPE_CUDA, AV_HWDEVICE_TYPE_D3D11VA, AV_HWDEVICE_TYPE_DXVA2
+        };
+        for (size_t n = 0; !dec && n < sizeof(devices) / sizeof(devices[0]); ++n) {
+            void *cursor = NULL;
+            const AVCodec *candidate;
+            while (!dec && (candidate = ff.av_codec_iterate(&cursor))) {
+                if (candidate->id != codec->id || !ff.av_codec_is_decoder(candidate)) continue;
+                const AVCodecHWConfig *cfg;
+                for (int i = 0; (cfg = ff.avcodec_get_hw_config(candidate, i)); ++i) {
+                    if (cfg->device_type != devices[n] ||
+                        !(cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) continue;
+                    AVBufferRef *device = NULL;
+                    if (ff.av_hwdevice_ctx_create(&device, devices[n], NULL, NULL, 0) < 0) break;
+                    codec = candidate;
+                    dec = ff.avcodec_alloc_context3(codec);
+                    if (!dec) {
+                        ff.av_buffer_unref(&device);
+                        return -1;
+                    }
+                    dec->hw_device_ctx = device;
+                    j->hw_format = cfg->pix_fmt;
+                    dec->opaque = j;
+                    dec->get_format = choose_format;
+                    break;
+                }
+            }
         }
     }
+    if (!dec) dec = ff.avcodec_alloc_context3(codec);
+    j->dec = dec;
+    if (!dec || ff.avcodec_parameters_to_context(dec, j->video->codecpar) < 0) return -1;
+    dec->pkt_timebase = j->video->time_base;
     return ff.avcodec_open2(dec, codec, NULL);
 }
 
