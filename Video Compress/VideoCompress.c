@@ -135,8 +135,7 @@ static int open_decoder(Job *j, int hardware)
     j->hw_format = AV_PIX_FMT_NONE;
     if (hardware) {
         const enum AVHWDeviceType devices[] = {
-            AV_HWDEVICE_TYPE_CUDA, AV_HWDEVICE_TYPE_QSV,
-            AV_HWDEVICE_TYPE_D3D11VA, AV_HWDEVICE_TYPE_DXVA2
+            AV_HWDEVICE_TYPE_CUDA, AV_HWDEVICE_TYPE_D3D11VA, AV_HWDEVICE_TYPE_DXVA2
         };
         for (size_t n = 0; !dec && n < sizeof(devices) / sizeof(devices[0]); ++n) {
             void *cursor = NULL;
