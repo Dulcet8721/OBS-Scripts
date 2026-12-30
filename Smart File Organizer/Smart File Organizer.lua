@@ -1272,12 +1272,10 @@ function script_update(settings)
         STATE.queue = {}
         STATE.seen = {}
         disconnect_recording()
-
         STATE.current_segment = nil
         STATE.active_context = nil
         STATE.last_focus_key = nil
         STATE.auto_split_grace_until = 0
-
         return
     end
     local active = recording_active()
@@ -1357,7 +1355,5 @@ function script_unload()
     STATE.active_context = nil
     STATE.current_segment = nil
     STATE.last_focus_key = nil
-
     STATE.auto_split_grace_until = 0
-
 end

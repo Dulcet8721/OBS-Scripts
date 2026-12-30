@@ -55,23 +55,6 @@ local NOTIFY_SLOTS = 128
 local NOTIFY_TOTAL = NOTIFY_HEADER + NOTIFY_SLOT * NOTIFY_SLOTS
 local NOTIFY_PAYLOAD_MAX = NOTIFY_SLOT - 8
 
-local FALLBACK_EN = {
-  ScriptDescription = " ",
-  GroupControl = "Partial replay control",
-  Enabled = "Enable partial replay",
-  ResetAfterSave = "Prevent overlap between buffers",
-  GroupLengths = "Partial replay length settings",
-  Clip1 = "Partial replay 1 (seconds)",
-  Clip2 = "Partial replay 2 (seconds)",
-  Clip3 = "Partial replay 3 (seconds)",
-  LengthsInfo = "Set a length shorter than the main replay buffer. Zero and lengths at or above the buffer length disable that hotkey.",
-  HotkeySave = "Save partial replay %d (%s)",
-  HotkeySaveMain = "Save main replay buffer (%s)",
-  Disabled = "disabled",
-  FullBuffer = "full buffer",
-  SecondsFormat = "%d sec",
-}
-
 function M.init_locale()
   if M.locale_loaded then return end
   M.locale_loaded = true
@@ -115,7 +98,7 @@ function M.getString(key)
       if ok and v ~= nil and v ~= "" then value = v end
     end
   end
-  if value == nil or value == "" then value = FALLBACK_EN[key] or key end
+  if value == nil or value == "" then value = key end
   return value
 end
 
@@ -143,7 +126,6 @@ typedef int BOOL;
 typedef unsigned short wchar_t;
 typedef const unsigned short* LPCWSTR;
 typedef size_t SIZE_T;
-
 typedef struct obs_output obs_output_t;
 typedef struct obs_encoder obs_encoder_t;
 typedef struct obs_data obs_data_t;
@@ -165,10 +147,7 @@ struct video_output_info {
 
 struct encoder_packet;
 struct encoder_packet_time;
-
-typedef void (*rbp_packet_cb_t)(obs_output_t *output, struct encoder_packet *pkt,
-                                struct encoder_packet_time *pkt_time, void *param);
-
+typedef void (*rbp_packet_cb_t)(obs_output_t *output, struct encoder_packet *pkt, struct encoder_packet_time *pkt_time, void *param);
 bool obs_frontend_replay_buffer_active(void);
 obs_output_t *obs_frontend_get_replay_buffer_output(void);
 void obs_output_add_packet_callback(obs_output_t *output, rbp_packet_cb_t cb, void *param);
@@ -180,7 +159,6 @@ uint32_t obs_output_get_width(obs_output_t *output);
 uint32_t obs_output_get_height(obs_output_t *output);
 obs_encoder_t *obs_output_get_video_encoder(obs_output_t *output);
 obs_encoder_t *obs_output_get_audio_encoder(obs_output_t *output, size_t idx);
-
 const char *obs_encoder_get_codec(obs_encoder_t *encoder);
 const char *obs_encoder_get_name(obs_encoder_t *encoder);
 obs_data_t *obs_encoder_get_settings(obs_encoder_t *encoder);
@@ -192,7 +170,6 @@ const char *obs_data_get_string(obs_data_t *data, const char *name);
 int64_t obs_data_get_int(obs_data_t *data, const char *name);
 bool obs_data_get_bool(obs_data_t *data, const char *name);
 void obs_data_release(obs_data_t *data);
-
 bool obs_initialized(void);
 float obs_get_video_hdr_nominal_peak_level(void);
 bool obs_get_video_info(void *info);
@@ -203,7 +180,6 @@ size_t audio_output_get_channels(const audio_t *audio);
 uint64_t os_gettime_ns(void);
 void bfree(void *ptr);
 char *os_generate_formatted_filename(const char *extension, bool space, const char *format);
-
 HANDLE CreateFileMappingW(HANDLE hFile, void *lpAttributes, DWORD flProtect, DWORD dwMaximumSizeHigh, DWORD dwMaximumSizeLow, LPCWSTR lpName);
 HANDLE OpenFileMappingW(DWORD dwDesiredAccess, BOOL bInheritHandle, LPCWSTR lpName);
 void *MapViewOfFile(HANDLE hFileMappingObject, DWORD dwDesiredAccess, DWORD dwFileOffsetHigh, DWORD dwFileOffsetLow, SIZE_T dwNumberOfBytesToMap);
@@ -702,8 +678,7 @@ function M.submit(engine, streams, path, slot, seconds, press)
   put(q.options, streams.muxer_settings)
   put(q.codec, v.codec)
   put(q.audio_codec, streams.audio_codec)
-  for _, k in ipairs({"width","height","fpsNum","fpsDen","bitrate","primaries","transfer",
-                      "colorspace","range","chromaLocation","codecTag"}) do
+  for _, k in ipairs({"width","height","fpsNum","fpsDen","bitrate","primaries","transfer", "colorspace","range","chromaLocation","codecTag"}) do
     q[k] = v[k]
   end
   q.peak = v.peak or 0
@@ -851,7 +826,6 @@ end
 function M.apply_settings(settings)
   local R = M
   if settings == nil then return end
-
   R.cfg.enabled = OBS.obs_data_get_bool(settings, "enabled") == true
   R.cfg.no_overlap = OBS.obs_data_get_bool(settings, "no_overlap") == true
   R.cfg.clip1_seconds = M.clamp_clip_seconds(OBS.obs_data_get_int(settings, "clip1_seconds"), DEFAULT_DURATIONS[1])

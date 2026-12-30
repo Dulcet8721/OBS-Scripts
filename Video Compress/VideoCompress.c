@@ -181,9 +181,7 @@ static int open_output(Job *j, const AVOutputFormat *fmt, const char *path)
     enc->height = j->height ? j->height : j->dec->height & ~1;
     enc->width = 2 * ff.av_rescale(j->dec->width, enc->height, 2LL * j->dec->height);
     if (enc->width < 2 || enc->height < 2) return -1;
-    int direct_hw = j->hw_format != AV_PIX_FMT_NONE && !j->fps &&
-        enc->width == j->dec->width && enc->height == j->dec->height &&
-        j->video->codecpar->format == AV_PIX_FMT_YUV420P;
+    int direct_hw = j->hw_format != AV_PIX_FMT_NONE && !j->fps && enc->width == j->dec->width && enc->height == j->dec->height && j->video->codecpar->format == AV_PIX_FMT_YUV420P;
     enc->pix_fmt = direct_hw ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
     enc->framerate = j->fps ? (AVRational){j->fps, 1} : ff.av_guess_frame_rate(j->in, j->video, NULL);
     enc->time_base = j->fps ? av_inv_q(enc->framerate) : j->video->time_base;
@@ -194,10 +192,7 @@ static int open_output(Job *j, const AVOutputFormat *fmt, const char *path)
     enc->color_range = j->dec->color_range;
     enc->max_b_frames = 2;
     if (fmt->flags & AVFMT_GLOBALHEADER) enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    if (ff.av_opt_set(enc->priv_data, "preset", "veryfast", 0) < 0 ||
-        ff.av_opt_set_int(enc->priv_data, "crf", j->crf, 0) < 0 ||
-        ff.avcodec_open2(enc, codec, NULL) < 0 ||
-        ff.avcodec_parameters_from_context(j->result->codecpar, enc) < 0) return -1;
+    if (ff.av_opt_set(enc->priv_data, "preset", "veryfast", 0) < 0 || ff.av_opt_set_int(enc->priv_data, "crf", j->crf, 0) < 0 || ff.avcodec_open2(enc, codec, NULL) < 0 || ff.avcodec_parameters_from_context(j->result->codecpar, enc) < 0) return -1;
     j->result->time_base = enc->time_base;
     j->result->avg_frame_rate = enc->framerate;
     j->stream_count = j->in->nb_streams;
@@ -228,27 +223,21 @@ static int open_filters(Job *j, AVFrame *f)
     char args[256];
     AVRational tb = j->video->time_base, sar = j->enc->sample_aspect_ratio;
     if (!sar.num || !sar.den) sar = (AVRational){1,1};
-    snprintf(args, sizeof(args), "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d",
-             f->width, f->height, f->format, tb.num, tb.den, sar.num, sar.den);
+    snprintf(args, sizeof(args), "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d", f->width, f->height, f->format, tb.num, tb.den, sar.num, sar.den);
     j->graph = ff.avfilter_graph_alloc();
-    if (!j->graph || ff.avfilter_graph_create_filter(&j->source, ff.avfilter_get_by_name("buffer"),
-            "input", args, NULL, j->graph) < 0) return -1;
+    if (!j->graph || ff.avfilter_graph_create_filter(&j->source, ff.avfilter_get_by_name("buffer"), "input", args, NULL, j->graph) < 0) return -1;
     AVFilterContext *last = j->source, *node;
     if (j->fps) {
         snprintf(args, sizeof(args), "fps=%d", j->fps);
-        if (ff.avfilter_graph_create_filter(&node, ff.avfilter_get_by_name("fps"), "fps", args, NULL, j->graph) < 0 ||
-            ff.avfilter_link(last, 0, node, 0) < 0) return -1;
+        if (ff.avfilter_graph_create_filter(&node, ff.avfilter_get_by_name("fps"), "fps", args, NULL, j->graph) < 0 || ff.avfilter_link(last, 0, node, 0) < 0) return -1;
         last = node;
     }
     snprintf(args, sizeof(args), "%d:%d", j->enc->width, j->enc->height);
     if (ff.avfilter_graph_create_filter(&node, ff.avfilter_get_by_name("scale"), "scale", args, NULL, j->graph) < 0 ||
         ff.avfilter_link(last, 0, node, 0) < 0) return -1;
     last = node;
-    if (ff.avfilter_graph_create_filter(&node, ff.avfilter_get_by_name("format"), "format",
-            j->enc->pix_fmt == AV_PIX_FMT_NV12 ? "pix_fmts=nv12" : "pix_fmts=yuv420p",
-            NULL, j->graph) < 0 || ff.avfilter_link(last, 0, node, 0) < 0 ||
-        ff.avfilter_graph_create_filter(&j->sink, ff.avfilter_get_by_name("buffersink"), "sink",
-            NULL, NULL, j->graph) < 0 || ff.avfilter_link(node, 0, j->sink, 0) < 0) return -1;
+    if (ff.avfilter_graph_create_filter(&node, ff.avfilter_get_by_name("format"), "format", j->enc->pix_fmt == AV_PIX_FMT_NV12 ? "pix_fmts=nv12" : "pix_fmts=yuv420p", NULL, j->graph) < 0 || ff.avfilter_link(last, 0, node, 0) < 0 || ff.avfilter_graph_create_filter(&j->sink, ff.avfilter_get_by_name("buffersink"), "sink", NULL, NULL, j->graph) < 0 || ff.avfilter_link(node, 0, j->sink, 0) < 0)
+            return -1;
     return ff.avfilter_graph_config(j->graph, NULL);
 }
 
@@ -318,15 +307,13 @@ static int decode(Job *j, AVPacket *p)
     return rc == AVERROR_EOF || rc == AVERROR(EAGAIN) ? 0 : -1;
 }
 
-static int compress_video(Job *j, const char *input, const char *output,
-                          const AVOutputFormat *fmt, int hardware)
+static int compress_video(Job *j, const char *input, const char *output, const AVOutputFormat *fmt, int hardware)
 {
     AVDictionary *opts = NULL;
     ff.av_dict_set(&opts, "protocol_whitelist", "file", 0);
     int rc = ff.avformat_open_input(&j->in, input, NULL, &opts);
     ff.av_dict_free(&opts);
-    if (rc < 0 || ff.avformat_find_stream_info(j->in, NULL) < 0 || open_decoder(j, hardware) < 0 ||
-        j->dec->height <= 0 || j->dec->width <= 0 || open_output(j, fmt, output) < 0) return -1;
+    if (rc < 0 || ff.avformat_find_stream_info(j->in, NULL) < 0 || open_decoder(j, hardware) < 0 || j->dec->height <= 0 || j->dec->width <= 0 || open_output(j, fmt, output) < 0) return -1;
     AVPacket *p = j->packet = ff.av_packet_alloc();
     j->encoded = ff.av_packet_alloc();
     j->decoded = ff.av_frame_alloc();
@@ -385,14 +372,17 @@ int wmain(int argc, wchar_t **argv)
     wchar_t temp[32768];
     if (!utf8(argv[1], input) || !utf8(argv[2], path) || !_wcsicmp(argv[1], argv[2])) return 1;
     const AVOutputFormat *fmt = ff.av_guess_format(NULL, path, NULL);
-    if (!fmt || (strcmp(fmt->name, "mov") && strcmp(fmt->name, "mp4") &&
-        strcmp(fmt->name, "matroska") && strcmp(fmt->name, "flv") && strcmp(fmt->name, "mpegts"))) return 1;
-    if (swprintf(temp, 32768, L"%ls.%lu.tmp", argv[2], GetCurrentProcessId()) < 0 ||
-        !utf8(temp, path)) return 1;
+    if (!fmt || (strcmp(fmt->name, "mov") && strcmp(fmt->name, "mp4") && strcmp(fmt->name, "matroska") && strcmp(fmt->name, "flv") && strcmp(fmt->name, "mpegts"))) return 1;
+    if (swprintf(temp, 32768, L"%ls.%lu.tmp", argv[2], GetCurrentProcessId()) < 0 || !utf8(temp, path))
+        return 1;
     HANDLE cancel = OpenEventW(SYNCHRONIZE, FALSE, argv[7]);
-    if (!cancel) return 1;
+    if (!cancel)
+        return 1;
     HANDLE file = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE) { CloseHandle(cancel); return 1; }
+    if (file == INVALID_HANDLE_VALUE) {
+        CloseHandle(cancel);
+        return 1;
+    }
     CloseHandle(file);
     int ok = 0;
     for (int hw = !!_wtoi(argv[6]); hw >= 0; --hw) {
@@ -404,7 +394,8 @@ int wmain(int argc, wchar_t **argv)
             ok = MoveFileExW(temp, argv[2], MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
             break;
         }
-        if (!retry) break;
+        if (!retry)
+            break;
     }
     if (!ok) DeleteFileW(temp);
     CloseHandle(cancel);

@@ -7,7 +7,7 @@
   "Clip1": "Partial replay 1 (seconds)",
   "Clip2": "Partial replay 2 (seconds)",
   "Clip3": "Partial replay 3 (seconds)",
-  "LengthsInfo": "Set a length shorter than the main replay buffer. Zero and lengths at or above the buffer length disable that hotkey.",
+  "LengthsInfo": "Values of 0 and >= the main buffer length fully disable the buffer for which an invalid value is set.",
   "HotkeySave": "Save partial replay %d (%s)",
   "HotkeySaveMain": "Save main replay buffer (%s)",
   "Disabled": "disabled",

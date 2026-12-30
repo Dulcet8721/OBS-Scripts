@@ -20,6 +20,7 @@ typedef struct {
     int bitrate, sampleRate, frameSize, priming, channels;
     char name[256];
 } BprAudio;
+
 typedef struct {
     int64_t press;
     int slot, seconds, protect, audio_count;
@@ -31,6 +32,7 @@ typedef struct {
     uint32_t size[7];
     char path[2048], options[2048], muxer[16], codec[16], audio_codec[16];
 } BprRequest;
+
 typedef struct {
     int slot, seconds, status;
     char path[2048];
@@ -50,14 +52,20 @@ typedef struct {
     int64_t bytes, last_video, latest_sys;
 } Ring;
 
-typedef struct { int64_t start, end; } Interval;
-typedef struct { Job *items[JOBS]; unsigned head, count; } Queue;
+typedef struct {
+    int64_t start, end;
+} Interval;
+
+typedef struct {
+    Job *items[JOBS];
+    unsigned head, count;
+} Queue;
+
 typedef struct {
     Packet *input;
     atomic_uint head, tail, dropped;
     atomic_bool stop, drained;
     HANDLE ingest, writer, input_event, write_event;
-
     int64_t max_time, max_size;
     Ring ring;
     CRITICAL_SECTION lock;
@@ -295,8 +303,7 @@ static void native_saved(void *data, void *params)
 API void bpr_watch(Engine *e, void *handler, int enable)
 {
     if (!handler) return;
-    void (*watch)(void *, const char *, SignalCallback, void *) =
-        enable ? signal_handler_connect : signal_handler_disconnect;
+    void (*watch)(void *, const char *, SignalCallback, void *) = enable ? signal_handler_connect : signal_handler_disconnect;
     watch(handler, "saving", native_saving, e);
     watch(handler, "saved", native_saved, e);
 }
@@ -385,7 +392,7 @@ typedef struct {
 
 static bool set_hdr(AVCodecParameters *p, int peak)
 {
-    enum { MASTERING_DISPLAY = 20, CONTENT_LIGHT = 22 };
+    enum {MASTERING_DISPLAY = 20, CONTENT_LIGHT = 22};
     PacketSideData *side = av_packet_side_data_new(&p->coded_side_data,
         &p->nb_coded_side_data, CONTENT_LIGHT, 2*sizeof(uint32_t), 0);
     if (!side) return false;

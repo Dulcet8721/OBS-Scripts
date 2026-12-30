@@ -102,6 +102,7 @@ ffi.cdef[[
     HANDLE CreateFileW(const wchar_t*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE);
     BOOL ReadFile(HANDLE, void*, DWORD, DWORD*, void*);
     typedef unsigned short WORD;
+
     typedef struct _STARTUPINFOW {
         DWORD cb;
         wchar_t* lpReserved;
@@ -122,17 +123,20 @@ ffi.cdef[[
         HANDLE hStdOutput;
         HANDLE hStdError;
     } STARTUPINFOW;
+
     typedef struct _PROCESS_INFORMATION {
         HANDLE hProcess;
         HANDLE hThread;
         DWORD dwProcessId;
         DWORD dwThreadId;
     } PROCESS_INFORMATION;
+
     DWORD GetModuleFileNameW(HINSTANCE, wchar_t*, DWORD);
     BOOL CreateProcessW(LPCWSTR, wchar_t*, void*, void*, BOOL, DWORD, void*, LPCWSTR, STARTUPINFOW*, PROCESS_INFORMATION*);
     DWORD WaitForSingleObject(HANDLE, DWORD);
     BOOL GetExitCodeProcess(HANDLE, DWORD*);
     typedef LRESULT (*WNDPROC)(HWND, UINT, WPARAM, LPARAM);
+
     typedef struct tagWNDCLASSEXA {
         UINT cbSize;
         UINT style;
@@ -147,6 +151,7 @@ ffi.cdef[[
         LPCSTR lpszClassName;
         HICON hIconSm;
     } WNDCLASSEXA;
+
     ATOM RegisterClassExA(const WNDCLASSEXA* lpwcx);
     BOOL UnregisterClassA(LPCSTR lpClassName, HINSTANCE hInstance);
     HWND CreateWindowExA(DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, void*, HINSTANCE, void*);
@@ -179,6 +184,7 @@ ffi.cdef[[
     HBRUSH CreateSolidBrush(COLORREF);
     int FillRect(HDC, const RECT*, HBRUSH);
     BOOL PlaySoundW(LPCWSTR, HINSTANCE, DWORD);
+
     typedef struct {
         DWORD dwFileAttributes;
         DWORD ftCreationTime_L; DWORD ftCreationTime_H;
@@ -191,6 +197,7 @@ ffi.cdef[[
         unsigned short cFileName[260];
         unsigned short cAlternateFileName[14];
     } WIN32_FIND_DATAW;
+
     HANDLE FindFirstFileW(LPCWSTR, void*);
     BOOL FindNextFileW(HANDLE, void*);
     BOOL FindClose(HANDLE);

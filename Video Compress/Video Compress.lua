@@ -9,6 +9,7 @@ ffi.cdef[[
     typedef unsigned short WORD;
     typedef unsigned char BYTE;
     typedef unsigned short wchar_t;
+
     typedef struct _STARTUPINFOW {
         DWORD cb;
         wchar_t* lpReserved;
@@ -29,12 +30,14 @@ ffi.cdef[[
         HANDLE hStdOutput;
         HANDLE hStdError;
     } STARTUPINFOW;
+
     typedef struct _PROCESS_INFORMATION {
         HANDLE hProcess;
         HANDLE hThread;
         DWORD dwProcessId;
         DWORD dwThreadId;
     } PROCESS_INFORMATION;
+
     int MultiByteToWideChar(unsigned int CodePage, DWORD dwFlags, const char* lpMultiByteStr, int cbMultiByte, wchar_t* lpWideCharStr, int cchWideChar);
     BOOL CreateProcessW(const wchar_t* lpApplicationName, wchar_t* lpCommandLine, void* lpProcessAttributes, void* lpThreadAttributes, BOOL bInheritHandles, DWORD dwCreationFlags, void* lpEnvironment, const wchar_t* lpCurrentDirectory, STARTUPINFOW* lpStartupInfo, PROCESS_INFORMATION* lpProcessInformation);
     DWORD GetExitCodeProcess(HANDLE hProcess, DWORD* lpExitCode);

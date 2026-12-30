@@ -24,16 +24,20 @@ struct encoder_packet {
     obs_encoder_t *encoder;
 };
 
-
 typedef struct encoder_packet Packet;
 _Static_assert(sizeof(Packet) == 88, "Expected Win64 encoder_packet");
-typedef struct AVRational { int num; int den; } AVRational;
+
+typedef struct AVRational {
+    int num; int den;
+} AVRational;
+
 typedef struct AVChannelLayout {
     int order;
     int nb_channels;
-    union { uint64_t mask; void *map; } u;
+    union {uint64_t mask; void *map;} u;
     void *opaque;
 } AVChannelLayout;
+
 typedef struct AVDictionary AVDictionary;
 typedef struct AVIOContext AVIOContext;
 typedef struct AVCodec AVCodec;
