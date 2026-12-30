@@ -3,6 +3,6 @@
   "GroupManagement": "File organization management",
   "EnableSorting": "Enable sorting",
   "AutoSplit": "Auto-split recording on focus change",
-  "NotifySplit": "Notify when a segment is saved on focus change (Notifier)",
+  "NotifySplit": "Notify when a segment is saved on focus change",
   "DesktopFolderName": "Desktop"
 }
