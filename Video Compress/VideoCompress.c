@@ -96,6 +96,8 @@ static int load_ffmpeg(void)
     return 1;
 }
 
+enum { STARTING = -1, FINISHING = -2 };
+
 typedef struct {
     AVFormatContext *in, *out;
     AVCodecContext *dec, *enc;
@@ -110,6 +112,9 @@ typedef struct {
     int crf, height, fps;
     int64_t end_pts, frames;
     HANDLE cancel;
+    volatile LONG *percent, *hundredths;
+    LONG last_progress;
+    int64_t first_pts, duration_us;
 } Job;
 
 static int cancelled(Job *j)
@@ -181,7 +186,9 @@ static int open_output(Job *j, const AVOutputFormat *fmt, const char *path)
     enc->height = j->height ? j->height : j->dec->height & ~1;
     enc->width = 2 * ff.av_rescale(j->dec->width, enc->height, 2LL * j->dec->height);
     if (enc->width < 2 || enc->height < 2) return -1;
-    int direct_hw = j->hw_format != AV_PIX_FMT_NONE && !j->fps && enc->width == j->dec->width && enc->height == j->dec->height && j->video->codecpar->format == AV_PIX_FMT_YUV420P;
+    int direct_hw = j->hw_format != AV_PIX_FMT_NONE && !j->fps &&
+                    enc->width == j->dec->width && enc->height == j->dec->height &&
+                    j->video->codecpar->format == AV_PIX_FMT_YUV420P;
     enc->pix_fmt = direct_hw ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
     enc->framerate = j->fps ? (AVRational){j->fps, 1} : ff.av_guess_frame_rate(j->in, j->video, NULL);
     enc->time_base = j->fps ? av_inv_q(enc->framerate) : j->video->time_base;
@@ -190,10 +197,16 @@ static int open_output(Job *j, const AVOutputFormat *fmt, const char *path)
     enc->color_trc = j->dec->color_trc;
     enc->colorspace = j->dec->colorspace;
     enc->color_range = j->dec->color_range;
-    enc->max_b_frames = 2;
+    enc->max_b_frames = 0;
     if (fmt->flags & AVFMT_GLOBALHEADER) enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    if (ff.av_opt_set(enc->priv_data, "preset", "veryfast", 0) < 0 || ff.av_opt_set_int(enc->priv_data, "crf", j->crf, 0) < 0 || ff.avcodec_open2(enc, codec, NULL) < 0 || ff.avcodec_parameters_from_context(j->result->codecpar, enc) < 0) return -1;
+    if (ff.av_opt_set(enc->priv_data, "preset", "veryfast", 0) < 0 ||
+        ff.av_opt_set_int(enc->priv_data, "crf", j->crf, 0) < 0 ||
+        ff.avcodec_open2(enc, codec, NULL) < 0 ||
+        ff.avcodec_parameters_from_context(j->result->codecpar, enc) < 0) return -1;
     j->result->time_base = enc->time_base;
+    j->duration_us = j->video->duration > 0
+        ? ff.av_rescale_q(j->video->duration, j->video->time_base, AV_TIME_BASE_Q)
+        : j->in->duration;
     j->result->avg_frame_rate = enc->framerate;
     j->stream_count = j->in->nb_streams;
     j->audio = ff.av_calloc(j->stream_count, sizeof(*j->audio));
@@ -247,10 +260,22 @@ static int encode(Job *j, AVFrame *f)
     AVPacket *p = j->encoded;
     int rc;
     while ((rc = ff.avcodec_receive_packet(j->enc, p)) >= 0) {
+        if (cancelled(j)) return -1;
+        int64_t pts = p->pts;
         p->stream_index = j->result->index;
         ff.av_packet_rescale_ts(p, j->enc->time_base, j->result->time_base);
         if (ff.av_interleaved_write_frame(j->out, p) < 0) return -1;
         j->frames++;
+        if (j->percent && pts != AV_NOPTS_VALUE && j->duration_us > 0) {
+            if (j->first_pts == AV_NOPTS_VALUE) j->first_pts = pts;
+            int64_t elapsed = ff.av_rescale_q(pts - j->first_pts, j->enc->time_base, AV_TIME_BASE_Q);
+            int64_t value = ff.av_rescale(elapsed, 10000, j->duration_us);
+            if (value > j->last_progress) {
+                j->last_progress = (LONG)min(value, 9999);
+                if (j->hundredths) InterlockedExchange(j->hundredths, j->last_progress);
+                InterlockedExchange(j->percent, j->last_progress / 100);
+            }
+        }
     }
     return rc == AVERROR_EOF || rc == AVERROR(EAGAIN) ? 0 : -1;
 }
@@ -335,7 +360,9 @@ static int compress_video(Job *j, const char *input, const char *output, const A
     }
     if (rc != AVERROR_EOF || (j->in->pb && j->in->pb->error < 0) ||
         decode(j, NULL) < 0 || filter(j, NULL) < 0 || encode(j, NULL) < 0 ||
-        !j->frames || ff.av_write_trailer(j->out) < 0 || j->out->pb->error < 0) return -1;
+        !j->frames || cancelled(j)) return -1;
+    if (j->percent) InterlockedExchange(j->percent, FINISHING);
+    if (ff.av_write_trailer(j->out) < 0 || j->out->pb->error < 0) return -1;
     return ff.avio_closep(&j->out->pb);
 }
 
@@ -364,7 +391,7 @@ static int utf8(const wchar_t *src, char *dst)
 
 int wmain(int argc, wchar_t **argv)
 {
-    if (argc != 8 || !load_ffmpeg()) return 1;
+    if (argc < 8 || argc > 9 || !load_ffmpeg()) return 1;
     ff.av_log_set_level(AV_LOG_QUIET);
     int crf = _wtoi(argv[3]), height = _wtoi(argv[4]), fps = _wtoi(argv[5]);
     if (crf < 1 || crf > 51 || height < 0 || height > 2160 || fps < 0 || fps > 60) return 1;
@@ -384,9 +411,20 @@ int wmain(int argc, wchar_t **argv)
         return 1;
     }
     CloseHandle(file);
+    HANDLE mapping = argc >= 9 ? OpenFileMappingW(FILE_MAP_WRITE, FALSE, argv[8]) : NULL;
+    // Older Lua scripts allocate just one LONG for whole percentages.
+    LONG *progress = mapping ? MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 2 * sizeof(LONG)) : NULL;
+    LONG *hundredths = progress ? progress + 1 : NULL;
+    if (mapping && !progress) progress = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(LONG));
+    if (mapping) CloseHandle(mapping);
     int ok = 0;
     for (int hw = !!_wtoi(argv[6]); hw >= 0; --hw) {
-        Job j = {.crf = crf, .height = height, .fps = fps, .cancel = cancel, .hw_format = AV_PIX_FMT_NONE};
+        if (WaitForSingleObject(cancel, 0) != WAIT_TIMEOUT) break;
+        if (progress) InterlockedExchange(progress, STARTING);
+        if (hundredths) InterlockedExchange(hundredths, STARTING);
+        Job j = {.crf = crf, .height = height, .fps = fps, .cancel = cancel,
+                 .percent = progress, .hundredths = hundredths, .last_progress = STARTING,
+                 .first_pts = AV_NOPTS_VALUE, .hw_format = AV_PIX_FMT_NONE};
         int rc = compress_video(&j, input, path, fmt, hw);
         int retry = j.hw_format != AV_PIX_FMT_NONE && !cancelled(&j);
         cleanup(&j);
@@ -398,6 +436,7 @@ int wmain(int argc, wchar_t **argv)
             break;
     }
     if (!ok) DeleteFileW(temp);
+    if (progress) UnmapViewOfFile(progress);
     CloseHandle(cancel);
     return ok ? 0 : 1;
 }

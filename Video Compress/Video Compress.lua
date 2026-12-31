@@ -45,6 +45,7 @@ ffi.cdef[[
     HANDLE GetModuleHandleA(const char*);
     DWORD GetModuleFileNameW(HANDLE, wchar_t*, DWORD);
     DWORD GetCurrentProcessId(void);
+    uint64_t GetTickCount64(void);
     HANDLE CreateEventW(void*, BOOL, BOOL, const wchar_t*);
     BOOL SetEvent(HANDLE);
     BOOL CloseHandle(HANDLE);
@@ -52,6 +53,10 @@ ffi.cdef[[
     HANDLE CreateFileMappingW(HANDLE, void*, DWORD, DWORD, DWORD, const wchar_t*);
     void* MapViewOfFile(HANDLE, DWORD, DWORD, DWORD, SIZE_T);
     BOOL UnmapViewOfFile(void*);
+    HANDLE LoadLibraryW(const wchar_t*);
+    void* GetProcAddress(HANDLE, const char*);
+    BOOL FreeLibrary(HANDLE);
+    typedef void (*vc_progress_fn)(const char*, const char*, const char*, const char*, int);
 ]]
 
 local kernel32 = ffi.load("kernel32")
@@ -93,6 +98,8 @@ local use_fps = false
 local open_in_explorer = true
 local global_settings = nil
 local comp_state = nil
+local ui_module, update_ui
+local refresh_needed = false
 
 local VC_NOTIFY_NAME = "Local\\OBS_VC_Notify_v1"
 local VC_NOTIFY_HEADER = 8
@@ -173,8 +180,70 @@ local function launch(exe, command, directory)
     return pi.hProcess
 end
 
+local function format_time(seconds)
+    local minutes = math.floor(seconds / 60)
+    if minutes >= 60 then
+        return string.format("%d:%02d:%02d", math.floor(minutes / 60), minutes % 60, seconds % 60)
+    end
+    return string.format("%02d:%02d", minutes, seconds % 60)
+end
+
+local function remaining_time(job, progress, now)
+    if not job.sample or progress < job.sample then
+        job.speed = nil
+        job.sample, job.sample_time = progress, now
+    end
+    local interval = now - job.sample_time
+    if interval >= 1000 and progress > job.sample then
+        local speed = (progress - job.sample) / interval
+        job.speed = job.speed and job.speed * 0.8 + speed * 0.2 or speed
+        job.sample, job.sample_time = progress, now
+    end
+    if not job.speed or interval > 5000 then return "—" end
+    local seconds = math.ceil((10000 - progress) / job.speed / 1000)
+    return "≈ " .. format_time(math.max(1, seconds))
+end
+
+local function display_progress()
+    if not update_ui then return end
+    local value, label = 0, ""
+    if comp_state then
+        local now = tonumber(kernel32.GetTickCount64())
+        local elapsed = math.floor((now - comp_state.started) / 1000)
+        value = comp_state.cancelling and -3 or tonumber(comp_state.progress[0])
+        if value == comp_state.last_value and elapsed == comp_state.last_second and not refresh_needed then return end
+        comp_state.last_value, comp_state.last_second = value, elapsed
+        if value == -3 then
+            label = getString("Cancelling")
+        elseif value == -2 then
+            label = getString("Finalizing")
+        elseif value == -1 then
+            label = getString("Compressing")
+        else
+            label = getString("Compressing") .. "  " .. value .. "%"
+        end
+        label = label .. "     " .. getString("Elapsed") .. " " .. format_time(elapsed)
+        if value >= 0 then
+            local progress = tonumber(comp_state.progress[1])
+            if progress < 0 then progress = value * 100 end
+            label = label .. "     " .. getString("Remaining") .. " " .. remaining_time(comp_state, progress, now)
+        else
+            comp_state.sample, comp_state.speed = nil, nil
+        end
+    end
+    refresh_needed = false
+    update_ui(getString("GroupCompress"), getString("CompressButton"), getString("Cancel"), label, value)
+end
+
 local function compress_file()
-    if comp_state or not input_file or input_file:find('"', 1, true) then return false end
+    if comp_state then
+        if not comp_state.cancelling and kernel32.SetEvent(comp_state.stop) ~= 0 then
+            comp_state.cancelling = true
+            display_progress()
+        end
+        return false
+    end
+    if not input_file or input_file:find('"', 1, true) then return false end
     local dir, name = input_file:match("^(.*[/\\])([^/\\]+)$")
     if not dir then return false end
     local bin = obs_directory()
@@ -184,27 +253,49 @@ local function compress_file()
     local event = "Local\\VideoCompress_" .. kernel32.GetCurrentProcessId() .. "_" .. tostring(obs.os_gettime_ns())
     local stop = kernel32.CreateEventW(nil, 1, 0, utf8_to_wide(event))
     if stop == nil then return false end
-    local cmd = string.format('"%s" "%s" "%s" %d %d %d %d "%s"', exe, input_file, output,
-        crf_value, use_resolution and resolution_value or 0, use_fps and fps_value or 0, use_hw_accel and 1 or 0, event)
-    local process = launch(exe, cmd, bin)
-    if process == nil then
+    local mapping_name = event .. "_progress"
+    local size = ffi.sizeof("int32_t[2]")
+    local mapping = kernel32.CreateFileMappingW(ffi.cast("HANDLE", -1), nil, 4, 0, size, utf8_to_wide(mapping_name))
+    local view = mapping ~= nil and kernel32.MapViewOfFile(mapping, 6, 0, 0, size) or nil
+    if view == nil then
+        if mapping ~= nil then kernel32.CloseHandle(mapping) end
         kernel32.CloseHandle(stop)
         return false
     end
-    comp_state = { process = process, output = output, stop = stop }
+    local progress = ffi.cast("volatile int32_t*", view)
+    progress[0], progress[1] = -1, -1
+    local cmd = string.format('"%s" "%s" "%s" %d %d %d %d "%s" "%s"', exe, input_file, output,
+        crf_value, use_resolution and resolution_value or 0, use_fps and fps_value or 0,
+        use_hw_accel and 1 or 0, event, mapping_name)
+    local process = launch(exe, cmd, bin)
+    if process == nil then
+        kernel32.UnmapViewOfFile(view)
+        kernel32.CloseHandle(mapping)
+        kernel32.CloseHandle(stop)
+        return false
+    end
+    comp_state = { process = process, output = output, stop = stop, mapping = mapping,
+                   progress = progress, view = view, started = tonumber(kernel32.GetTickCount64()) }
     if global_settings then obs.obs_data_set_string(global_settings, "input_file", "") end
     input_file = ""
     return true
 end
 
 local function close_job()
+    kernel32.UnmapViewOfFile(comp_state.view)
+    kernel32.CloseHandle(comp_state.mapping)
     kernel32.CloseHandle(comp_state.process)
     kernel32.CloseHandle(comp_state.stop)
     comp_state = nil
+    display_progress()
 end
 
 function script_tick(seconds)
-    if not comp_state or kernel32.WaitForSingleObject(comp_state.process, 0) == 258 then return end
+    if not comp_state then return end
+    if kernel32.WaitForSingleObject(comp_state.process, 0) == 258 then
+        display_progress()
+        return
+    end
     local code = ffi.new("DWORD[1]")
     local success = kernel32.GetExitCodeProcess(comp_state.process, code) ~= 0 and code[0] == 0
     local path = comp_state.output
@@ -219,6 +310,15 @@ end
 
 function script_load(settings)
     init_locale()
+    local dir = script_path():match("(.*[/\\])") or ""
+    ui_module = kernel32.LoadLibraryW(utf8_to_wide(dir .. "VCProgress.dll"))
+    if ui_module ~= nil then
+        local proc = kernel32.GetProcAddress(ui_module, "vc_progress")
+        if proc ~= nil then update_ui = ffi.cast("vc_progress_fn", proc) end
+    end
+    if not update_ui then
+        obs.script_log(obs.LOG_WARNING, "Video Compress: VCProgress.dll unavailable")
+    end
     script_update(settings)
     vc_notify_open()
 end
@@ -272,6 +372,8 @@ function script_unload()
         close_job()
     end
     vc_notify_close()
+    update_ui = nil
+    if ui_module ~= nil then kernel32.FreeLibrary(ui_module); ui_module = nil end
     if global_settings then pcall(obs.obs_data_release, global_settings); global_settings = nil end
     if default_loc then pcall(obs.obs_data_release, default_loc); default_loc = nil end
     if current_loc then pcall(obs.obs_data_release, current_loc); current_loc = nil end
@@ -298,7 +400,10 @@ function script_properties()
     obs.obs_properties_add_int_slider(g_compress, "fps_value", getString("FPSValue"), 10, 60, 1)
     obs.obs_properties_add_bool(g_compress, "use_fps", getString("UseFPS"))
     obs.obs_properties_add_bool(g_compress, "open_in_explorer", getString("OpenInExplorer"))
-    obs.obs_properties_add_button(g_compress, "compress_button", getString("CompressButton"), function(properties, property) return compress_file() end)
+    local button = comp_state and getString("Cancel") or getString("CompressButton")
+    if not update_ui then button = getString("CompressButton") .. " / " .. getString("Cancel") end
+    obs.obs_properties_add_button(g_compress, "compress_button", button, compress_file)
+    refresh_needed = true
     obs.obs_properties_add_group(props, "group_compress", getString("GroupCompress"), obs.OBS_GROUP_NORMAL, g_compress)
     return props
 end
