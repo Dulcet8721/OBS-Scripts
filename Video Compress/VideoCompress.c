@@ -31,6 +31,7 @@
     X(av_frame_alloc) \
     X(av_frame_copy_props) \
     X(av_frame_free) \
+    X(av_frame_move_ref) \
     X(av_frame_unref) \
     X(av_free) \
     X(av_hwdevice_ctx_create) \
@@ -63,6 +64,7 @@
     X(av_codec_is_decoder) \
     X(av_packet_alloc) \
     X(av_packet_free) \
+    X(av_packet_move_ref) \
     X(av_packet_rescale_ts) \
     X(av_packet_unref) \
     X(avcodec_alloc_context3) \
@@ -98,7 +100,21 @@ static int load_ffmpeg(void)
 
 enum { STARTING = -1, FINISHING = -2 };
 
+enum { QUEUE_SIZE = 8 };
+
 typedef struct {
+    AVFrame *frame;
+    AVPacket *audio;
+} Item;
+
+typedef struct {
+    HANDLE worker, stop, space, ready;
+    Item items[QUEUE_SIZE];
+    unsigned next;
+} Queue;
+
+typedef struct {
+    Queue queue;
     AVFormatContext *in, *out;
     AVCodecContext *dec, *enc;
     AVFilterGraph *graph;
@@ -106,6 +122,7 @@ typedef struct {
     AVFrame *decoded, *software, *filtered;
     AVPacket *packet, *encoded;
     AVStream *video, *result;
+    AVRational input_time_base;
     AVStream **audio;
     unsigned stream_count;
     enum AVPixelFormat hw_format;
@@ -234,7 +251,7 @@ static int open_output(Job *j, const AVOutputFormat *fmt, const char *path)
 static int open_filters(Job *j, AVFrame *f)
 {
     char args[256];
-    AVRational tb = j->video->time_base, sar = j->enc->sample_aspect_ratio;
+    AVRational tb = j->input_time_base, sar = j->enc->sample_aspect_ratio;
     if (!sar.num || !sar.den) sar = (AVRational){1,1};
     snprintf(args, sizeof(args), "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d", f->width, f->height, f->format, tb.num, tb.den, sar.num, sar.den);
     j->graph = ff.avfilter_graph_alloc();
@@ -283,13 +300,6 @@ static int encode(Job *j, AVFrame *f)
 static int filter(Job *j, AVFrame *f)
 {
     if (f) {
-        int64_t duration = f->duration;
-        if (duration <= 0) {
-            AVRational rate = ff.av_guess_frame_rate(j->in, j->video, f);
-            duration = rate.num > 0 ? ff.av_rescale_q(1, av_inv_q(rate), j->video->time_base) : 1;
-        }
-        f->pts = f->best_effort_timestamp == AV_NOPTS_VALUE ? j->end_pts : f->best_effort_timestamp;
-        j->end_pts = f->pts + duration;
         if (!j->graph && !j->fps && f->format == j->enc->pix_fmt &&
             f->width == j->enc->width && f->height == j->enc->height) {
             f->pict_type = AV_PICTURE_TYPE_NONE;
@@ -314,6 +324,87 @@ static int filter(Job *j, AVFrame *f)
     return rc == AVERROR_EOF || rc == AVERROR(EAGAIN) ? 0 : -1;
 }
 
+static int write_item(Job *j, Item item)
+{
+    if (item.frame) return filter(j, item.frame);
+    return ff.av_interleaved_write_frame(j->out, item.audio);
+}
+
+static DWORD WINAPI encode_worker(void *arg)
+{
+    Job *j = arg;
+    Queue *q = &j->queue;
+    HANDLE wait[] = {j->cancel, q->stop, q->ready};
+    for (unsigned i = 0; ; i = (i + 1) % QUEUE_SIZE) {
+        if (WaitForMultipleObjects(3, wait, FALSE, INFINITE) != WAIT_OBJECT_0 + 2) return 1;
+        Item *item = &q->items[i];
+        if (!item->frame && !item->audio) return 0;
+        int rc = write_item(j, *item);
+        ff.av_frame_free(&item->frame);
+        ff.av_packet_free(&item->audio);
+        if (rc < 0 || !ReleaseSemaphore(q->space, 1, NULL)) return 1;
+    }
+}
+
+static int start_queue(Job *j)
+{
+    Queue *q = &j->queue;
+    q->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    q->space = CreateSemaphoreW(NULL, QUEUE_SIZE, QUEUE_SIZE, NULL);
+    q->ready = CreateSemaphoreW(NULL, 0, QUEUE_SIZE, NULL);
+    if (!q->stop || !q->space || !q->ready) return -1;
+    q->worker = CreateThread(NULL, 0, encode_worker, j, 0, NULL);
+    return q->worker ? 0 : -1;
+}
+
+static int submit(Job *j, AVFrame *frame, AVPacket *audio)
+{
+    Queue *q = &j->queue;
+    if (!q->worker) return write_item(j, (Item){frame, audio});
+
+    // The encoder can fail while the decoder is waiting for a free slot.
+    HANDLE wait[] = {j->cancel, q->worker, q->space};
+    if (WaitForMultipleObjects(3, wait, FALSE, INFINITE) != WAIT_OBJECT_0 + 2) return -1;
+    Item *item = &q->items[q->next];
+    if (frame) {
+        item->frame = ff.av_frame_alloc();
+        if (!item->frame) return -1;
+        ff.av_frame_move_ref(item->frame, frame);
+    } else if (audio) {
+        item->audio = ff.av_packet_alloc();
+        if (!item->audio) return -1;
+        ff.av_packet_move_ref(item->audio, audio);
+    }
+    q->next = (q->next + 1) % QUEUE_SIZE;
+    return ReleaseSemaphore(q->ready, 1, NULL) ? 0 : -1;
+}
+
+static int drain_queue(Job *j)
+{
+    if (!j->queue.worker) return 0;
+    // An empty slot marks EOF after all queued audio and video.
+    DWORD code;
+    if (submit(j, NULL, NULL) < 0 || WaitForSingleObject(j->queue.worker, INFINITE) != WAIT_OBJECT_0)
+        return -1;
+    return GetExitCodeThread(j->queue.worker, &code) && code == 0 ? 0 : -1;
+}
+
+static void close_queue(Queue *q)
+{
+    if (q->worker) {
+        SetEvent(q->stop);
+        WaitForSingleObject(q->worker, INFINITE);
+        CloseHandle(q->worker);
+        for (int i = 0; i < QUEUE_SIZE; ++i) {
+            ff.av_frame_free(&q->items[i].frame);
+            ff.av_packet_free(&q->items[i].audio);
+        }
+    }
+    if (q->stop) CloseHandle(q->stop);
+    if (q->space) CloseHandle(q->space);
+    if (q->ready) CloseHandle(q->ready);
+}
+
 static int decode(Job *j, AVPacket *p)
 {
     if (ff.avcodec_send_packet(j->dec, p) < 0) return -1;
@@ -325,7 +416,14 @@ static int decode(Job *j, AVPacket *p)
                 ff.av_frame_copy_props(j->software, f) < 0) return -1;
             f = j->software;
         }
-        if (filter(j, f) < 0) return -1;
+        int64_t duration = f->duration;
+        if (duration <= 0) {
+            AVRational rate = ff.av_guess_frame_rate(j->in, j->video, f);
+            duration = rate.num > 0 ? ff.av_rescale_q(1, av_inv_q(rate), j->input_time_base) : 1;
+        }
+        f->pts = f->best_effort_timestamp == AV_NOPTS_VALUE ? j->end_pts : f->best_effort_timestamp;
+        j->end_pts = f->pts + duration;
+        if (submit(j, f, NULL) < 0) return -1;
         ff.av_frame_unref(j->decoded);
         ff.av_frame_unref(j->software);
     }
@@ -345,6 +443,8 @@ static int compress_video(Job *j, const char *input, const char *output, const A
     j->software = ff.av_frame_alloc();
     j->filtered = ff.av_frame_alloc();
     if (!p || !j->encoded || !j->decoded || !j->software || !j->filtered) return -1;
+    j->input_time_base = j->video->time_base;
+    if (j->hw_format != AV_PIX_FMT_NONE && start_queue(j) < 0) return -1;
     while ((rc = ff.av_read_frame(j->in, p)) >= 0) {
         if (cancelled(j) || (p->flags & AV_PKT_FLAG_CORRUPT)) return -1;
         int i = p->stream_index;
@@ -354,12 +454,12 @@ static int compress_video(Job *j, const char *input, const char *output, const A
             AVStream *dst = j->audio[i];
             ff.av_packet_rescale_ts(p, j->in->streams[i]->time_base, dst->time_base);
             p->stream_index = dst->index;
-            if (ff.av_interleaved_write_frame(j->out, p) < 0) return -1;
+            if (submit(j, NULL, p) < 0) return -1;
         }
         ff.av_packet_unref(p);
     }
     if (rc != AVERROR_EOF || (j->in->pb && j->in->pb->error < 0) ||
-        decode(j, NULL) < 0 || filter(j, NULL) < 0 || encode(j, NULL) < 0 ||
+        decode(j, NULL) < 0 || drain_queue(j) < 0 || filter(j, NULL) < 0 || encode(j, NULL) < 0 ||
         !j->frames || cancelled(j)) return -1;
     if (j->percent) InterlockedExchange(j->percent, FINISHING);
     if (ff.av_write_trailer(j->out) < 0 || j->out->pb->error < 0) return -1;
@@ -368,6 +468,7 @@ static int compress_video(Job *j, const char *input, const char *output, const A
 
 static void cleanup(Job *j)
 {
+    close_queue(&j->queue);
     ff.av_packet_free(&j->packet);
     ff.av_packet_free(&j->encoded);
     ff.av_frame_free(&j->decoded);
