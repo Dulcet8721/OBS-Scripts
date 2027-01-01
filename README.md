@@ -25,15 +25,16 @@
 
 ---
 
-### 💾 Video Compress
+### 💾 External FFmpeg Compress
 
 **Возможности:**
-- Сжатие видеофайлов в `H.264` программным кодировщиком `libx264` из комплекта OBS.
+- Сжатие видеофайлов в `H.264` через `x264` или `AV1` через `SVT-AV1` в зависимости от выбранной сборки `ffmpeg.exe`.
 - Настройка степени сжатия CRF, выходного разрешения и частоты кадров. 
 - Поддержка аппаратного ускорения декодирования.
+- Отображение прогресса, прошедшего и примерного оставшегося времени. Возможность отменить сжатие.
 - Интеграция с [Notifier](../../wiki/Notifier).
 
-[Подробное описание Video Compress →](../../wiki/Video-Compress)
+[Подробное описание External FFmpeg Compress →](../../wiki/External-FFmpeg-Compress)
 
 ---
 
@@ -42,7 +43,7 @@
 **Возможности:**
 - Визуальные и звуковые уведомления, сигнализирующие о сохранении файлов OBS.
 - Настройка масштаба, позиции, длительности, звука и громкости уведомлений.
-- Интеграция с [Better Partial Replay](../../wiki/Better-Partial-Replay), [Smart File Organizer](../../wiki/Smart-File-Organizer) и [Video Compress](../../wiki/Video-Compress).
+- Интеграция с [Better Partial Replay](../../wiki/Better-Partial-Replay), [Smart File Organizer](../../wiki/Smart-File-Organizer) и [External FFmpeg Compress](../../wiki/External-FFmpeg-Compress).
 
 [Подробное описание Notifier →](../../wiki/Notifier)
 
@@ -87,7 +88,7 @@
 | Скрипт | Минимальная версия OBS | Платформа |
 | :--- | :--- | :--- |
 | Better Partial Replay | 33.0.0+ | Windows x64 |
-| Video Compress | 32.2.0+ | Windows x64 |
+| External FFmpeg Compress | 32.2.0+ | Windows x64 |
 | Notifier | 32.2.0+ | Windows x64 |
 | Smart File Organizer | 30.0.0+ | Windows |
 | Source Switcher | 30.0.0+ | Windows |

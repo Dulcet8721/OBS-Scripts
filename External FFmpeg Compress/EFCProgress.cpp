@@ -1,5 +1,5 @@
 // MSVC x64, Qt 6 MSVC x64. Run in the x64 Native Tools prompt with QTDIR set.
-// cl /std:c++17 /Zc:__cplusplus /permissive- /O2 /MD /EHsc /LD /I"%QTDIR%\include" VCProgress.cpp /link /LIBPATH:"%QTDIR%\lib" Qt6Widgets.lib Qt6Gui.lib Qt6Core.lib
+// cl /std:c++17 /Zc:__cplusplus /permissive- /O2 /MD /EHsc /LD /I"%QTDIR%\include" EFCProgress.cpp /link /LIBPATH:"%QTDIR%\lib" Qt6Widgets.lib Qt6Gui.lib Qt6Core.lib
 
 #include <windows.h>
 #include <QtCore/QPointer>
@@ -34,7 +34,7 @@ static void updateControls(const QString &group, const QString &start, const QSt
     if (!form) return;
     for (auto button : box->findChildren<QPushButton *>()) {
         if (button->text() != start && button->text() != cancel) continue;
-        auto bar = box->findChild<QProgressBar *>("VCProgress");
+        auto bar = box->findChild<QProgressBar *>("EFCProgress");
         if (status.isEmpty()) {
             button->setText(start);
             button->setEnabled(true);
@@ -47,7 +47,7 @@ static void updateControls(const QString &group, const QString &start, const QSt
             form->getWidgetPosition(button, &row, &role);
             if (row < 0) return;
             bar = new QProgressBar(box);
-            bar->setObjectName("VCProgress");
+            bar->setObjectName("EFCProgress");
             bar->setAlignment(Qt::AlignCenter);
             form->insertRow(row, bar);
         }
@@ -62,14 +62,14 @@ static void updateControls(const QString &group, const QString &start, const QSt
     }
 }
 
-extern "C" __declspec(dllexport) void vc_progress(const char *group, const char *start, const char *cancel,
+extern "C" __declspec(dllexport) void efc_progress(const char *group, const char *start, const char *cancel,
                                                   const char *status, int percent)
 {
     if (!qApp) return;
     // Queued UI calls can outlive a Lua script reload.
     static HMODULE module = nullptr;
     if (!module && !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                                      reinterpret_cast<LPCWSTR>(&vc_progress), &module)) return;
+                                      reinterpret_cast<LPCWSTR>(&efc_progress), &module)) return;
     QMetaObject::invokeMethod(qApp, [title = QString::fromUtf8(group), run = QString::fromUtf8(start),
                                      stop = QString::fromUtf8(cancel), text = QString::fromUtf8(status), percent]() {
         updateControls(title, run, stop, text, percent);

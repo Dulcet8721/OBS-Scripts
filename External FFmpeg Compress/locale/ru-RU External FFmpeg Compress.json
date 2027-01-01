@@ -16,5 +16,8 @@
   "UseResolution": "Изменять разрешение",
   "FPSValue": "Частота кадров",
   "UseFPS": "Изменять частоту кадров",
-  "OpenInExplorer": "Показывать файл в проводнике после сжатия"
+  "OpenInExplorer": "Показывать файл в проводнике после сжатия",
+  "FFmpegPath": "Путь к FFmpeg",
+  "Encoder": "Кодировщик видео",
+  "MissingEncoder": "Выберите ffmpeg.exe с поддержкой libx264 или libsvtav1."
 }
