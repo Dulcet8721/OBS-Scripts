@@ -188,7 +188,7 @@ BOOL CloseHandle(HANDLE hObject);
 
 typedef struct {
     int bitrate, sampleRate, frameSize, priming, channels;
-    char name[256];
+    char name[256], codec[16];
 } BprAudio;
 typedef struct {
     int64_t press;
@@ -199,7 +199,7 @@ typedef struct {
     BprAudio audio[6];
     const uint8_t *extra[7];
     uint32_t size[7];
-    char path[2048], options[2048], muxer[16], codec[16], audio_codec[16];
+    char path[2048], options[2048], muxer[16], codec[16];
 } BprRequest;
 typedef struct {
     int slot, seconds, status;
@@ -439,7 +439,7 @@ end
 function M.describe_streams(out)
   local R = M
   local obs = R.C_obs
-  local info = { audio = {}, audio_codec = "", muxer_settings = "" }
+  local info = { audio = {}, muxer_settings = "" }
 
   if out == nil then return nil, "no-output" end
   local s = obs.obs_output_get_settings(out)
@@ -520,13 +520,11 @@ function M.describe_streams(out)
     local aenc = obs.obs_output_get_audio_encoder(out, i)
     if aenc == nil then break end
     local acodec = R.cstr(obs.obs_encoder_get_codec(aenc)):lower()
-    if i == 0 then
-      info.audio_codec = acodec
-      if not R.is_one_of(acodec, { "aac", "opus" }) then
-        return nil, "audio-codec-" .. (acodec ~= "" and acodec or "unknown")
-      end
+    if not R.is_one_of(acodec, { "aac", "opus", "flac", "alac", "pcm_s16le", "pcm_s24le", "pcm_f32le" }) then
+      return nil, "audio-codec-" .. (acodec ~= "" and acodec or "unknown")
     end
     info.audio[#info.audio + 1] = {
+      codec = acodec,
       name = R.cstr(obs.obs_encoder_get_name(aenc)),
       extradata = R.get_encoder_extra_data(aenc),
       bitrate = R.encoder_bitrate(aenc),
@@ -677,7 +675,6 @@ function M.submit(engine, streams, path, slot, seconds, press)
   put(q.muxer, muxers[streams.container])
   put(q.options, streams.muxer_settings)
   put(q.codec, v.codec)
-  put(q.audio_codec, streams.audio_codec)
   for _, k in ipairs({"width","height","fpsNum","fpsDen","bitrate","primaries","transfer", "colorspace","range","chromaLocation","codecTag"}) do
     q[k] = v[k]
   end
@@ -688,6 +685,7 @@ function M.submit(engine, streams, path, slot, seconds, press)
     if i > 0 then
       local a = q.audio[i-1]
       put(a.name, track.name)
+      put(a.codec, track.codec)
       for _, k in ipairs({"bitrate","sampleRate","frameSize","priming","channels"}) do
         a[k] = track[k]
       end

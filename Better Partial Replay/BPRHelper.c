@@ -18,7 +18,7 @@
 
 typedef struct {
     int bitrate, sampleRate, frameSize, priming, channels;
-    char name[256];
+    char name[256], codec[16];
 } BprAudio;
 
 typedef struct {
@@ -30,7 +30,7 @@ typedef struct {
     BprAudio audio[6];
     const uint8_t *extra[7];
     uint32_t size[7];
-    char path[2048], options[2048], muxer[16], codec[16], audio_codec[16];
+    char path[2048], options[2048], muxer[16], codec[16];
 } BprRequest;
 
 typedef struct {
@@ -413,7 +413,7 @@ static bool set_hdr(AVCodecParameters *p, int peak)
 
 static bool add_stream(AVFormatContext *ctx, BprRequest *q, int i, AVRational *tb)
 {
-    const AVCodecDescriptor *codec = avcodec_descriptor_get_by_name(i ? q->audio_codec : q->codec);
+    const AVCodecDescriptor *codec = avcodec_descriptor_get_by_name(i ? q->audio[i-1].codec : q->codec);
     AVStream *s = avformat_new_stream(ctx,NULL);
     if (!codec || !s || !s->codecpar) return false;
     AVCodecParameters *p = s->codecpar;
@@ -447,6 +447,17 @@ static bool add_stream(AVFormatContext *ctx, BprRequest *q, int i, AVRational *t
         p->sample_rate = a->sampleRate;
         p->frame_size = a->frameSize;
         p->initial_padding = a->priming;
+        if (!strcmp(a->codec, "flac")) {
+            p->bits_per_raw_sample = 16;
+        } else if (!strcmp(a->codec, "alac")) {
+            p->bits_per_raw_sample = 24;
+        } else if (!strncmp(a->codec, "pcm_", 4)) {
+            int bits = !strcmp(a->codec, "pcm_s16le") ? 16 : !strcmp(a->codec, "pcm_s24le") ? 24 : 32;
+            p->bits_per_coded_sample = bits;
+            p->bits_per_raw_sample = bits;
+            p->block_align = a->channels * (bits / 8);
+            p->bit_rate = (int64_t)a->sampleRate * p->block_align * 8;
+        }
         if (a->channels == 5) av_channel_layout_from_mask(&p->ch_layout,0x10F);
         else av_channel_layout_default(&p->ch_layout,a->channels);
     }
