@@ -5,6 +5,7 @@
 #include <QtCore/QPointer>
 #include <QtWidgets/QApplication>
 #include <QtWidgets/QFormLayout>
+#include <QtWidgets/QDialog>
 #include <QtWidgets/QGroupBox>
 #include <QtWidgets/QProgressBar>
 #include <QtWidgets/QPushButton>
@@ -13,10 +14,12 @@ static QGroupBox *compressionGroup(const QString &group)
 {
     // OBS recreates the properties when the selected script changes.
     static QPointer<QGroupBox> current;
-    if (current && current->isVisible() && current->title() == group) return current;
+    // A probe or encode can finish while ScriptsTool is hidden in the tray.
+    if (current && current->title() == group && current->isVisibleTo(current->window())) return current;
     for (QWidget *widget : QApplication::allWidgets()) {
         auto box = qobject_cast<QGroupBox *>(widget);
-        if (box && box->title() == group && box->isVisible() && box->parentWidget() &&
+        if (box && box->title() == group && box->window()->inherits("ScriptsTool") &&
+            box->isVisibleTo(box->window()) && box->parentWidget() &&
             box->parentWidget()->objectName() == "PropertiesContainer") {
             current = box;
             return box;
@@ -72,6 +75,14 @@ extern "C" __declspec(dllexport) void efc_progress(const char *group, const char
                                       reinterpret_cast<LPCWSTR>(&efc_progress), &module)) return;
     QMetaObject::invokeMethod(qApp, [title = QString::fromUtf8(group), run = QString::fromUtf8(start),
                                      stop = QString::fromUtf8(cancel), text = QString::fromUtf8(status), percent]() {
+        if (percent == -4) {
+            // The async encoder probe finished. Only reload the current EFC view.
+            QWidget *view = compressionGroup(title);
+            while (view && !view->inherits("OBSPropertiesView")) view = view->parentWidget();
+            if (view && !view->findChild<QDialog *>())
+                QMetaObject::invokeMethod(view, "ReloadProperties", Qt::QueuedConnection);
+            return;
+        }
         updateControls(title, run, stop, text, percent);
     }, Qt::QueuedConnection);
 }

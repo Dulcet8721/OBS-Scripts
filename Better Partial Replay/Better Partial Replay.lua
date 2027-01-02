@@ -1,4 +1,6 @@
 local ffi = require("ffi")
+ffi.cdef[[unsigned long GetCurrentProcessId(void);]]
+local ipc_suffix = "_" .. tostring(ffi.C.GetCurrentProcessId())
 local OBS = obslua
 local M = {}
 
@@ -43,12 +45,12 @@ M.frontend_cb = nil
 M.frontend_cb_registered = false
 M.unloaded = false
 
-local SFO_BRIDGE_NAME = "Local\\OBS_SFO_Bridge_v1"
+local SFO_BRIDGE_NAME = "Local\\OBS_SFO_Bridge_v1" .. ipc_suffix
 local SFO_BRIDGE_HEADER = 8
 local SFO_BRIDGE_SLOT = 1024
 local SFO_BRIDGE_SLOTS = 128
 local SFO_BRIDGE_TOTAL = SFO_BRIDGE_HEADER + SFO_BRIDGE_SLOT * SFO_BRIDGE_SLOTS
-local NOTIFY_NAME = "Local\\OBS_BPR_Notify_v1"
+local NOTIFY_NAME = "Local\\OBS_BPR_Notify_v1" .. ipc_suffix
 local NOTIFY_HEADER = 8
 local NOTIFY_SLOT = 1024
 local NOTIFY_SLOTS = 128
@@ -713,12 +715,17 @@ local function request(slot)
   if not streams then return end
   local path = M.build_output_paths(out, seconds, slot, streams.container)
   if not path then return end
-  M.submit(M.active.engine, streams, path, slot, seconds, press)
+  local rc = M.submit(M.active.engine, streams, path, slot, seconds, press)
+  if rc <= 0 then
+    OBS.script_log(OBS.LOG_WARNING, "BPR: slot " .. slot .. (rc == 0 and " queue full" or " request failed: " .. rc))
+  end
 end
 
 function M.on_hotkey_for(slot)
   return function(pressed)
-    if pressed then pcall(request, slot) end
+    if not pressed then return end
+    local ok, err = pcall(request, slot)
+    if not ok then OBS.script_log(OBS.LOG_WARNING, "BPR: " .. tostring(err)) end
   end
 end
 M.on_main_hotkey = M.on_hotkey_for(M.MAIN_CAPTURE_SLOT)
@@ -730,6 +737,10 @@ local function results(a)
       local path = ffi.string(r.path)
       M.shm_bridge_write(path)
       M.shm_notify_write(path, r.slot == 0 and 0 or r.seconds)
+    elseif r.status == 2 then
+      OBS.script_log(OBS.LOG_INFO, "BPR: slot " .. r.slot .. " skipped, no new video")
+    else
+      OBS.script_log(OBS.LOG_WARNING, "BPR: slot " .. r.slot .. " save failed (" .. r.status .. ")")
     end
   end
 end
@@ -956,17 +967,8 @@ function script_unload()
   M.detach()
   collect(true)
   M.shm_close_all()
-  pcall(function()
-    if OBS ~= nil and OBS.obs_hotkey_unregister ~= nil then
-      for slot = 1, #M.HOTKEY_KEYS do
-        local id = M.hotkey_ids[slot]
-        if id ~= nil then
-          OBS.obs_hotkey_unregister(id)
-          M.hotkey_ids[slot] = nil
-        end
-      end
-    end
-  end)
+  -- OBS removes Lua hotkey callbacks when unloading the script.
+  M.hotkey_ids = {}
   M.hotkey_cbs = {}
   M.hotkey_desc_cache = {}
   M.frontend_cb = nil

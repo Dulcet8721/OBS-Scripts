@@ -2,3 +2,6 @@ Better Partial Replay/BPRHelper.dll
 /dist/
 Notifier/MediaInfo.exe
 External FFmpeg Compress/EFCProgress.dll
+Toggle OBS UI/ToggleUI.dll
+Smart File Organizer/SFOHelper.dll
+Source Switcher/SceneWatch.dll

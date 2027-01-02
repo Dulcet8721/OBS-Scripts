@@ -7,6 +7,7 @@ ffi.cdef[[
     typedef int BOOL;
     typedef unsigned long DWORD;
     typedef unsigned short wchar_t;
+    int MultiByteToWideChar(unsigned int, DWORD, const char*, int, unsigned short*, int);
     DWORD GetWindowThreadProcessId(HWND hWnd, DWORD* lpdwProcessId);
     void* OpenProcess(DWORD dwDesiredAccess, BOOL bInheritHandle, DWORD dwProcessId);
     BOOL QueryFullProcessImageNameW(void* hProcess, DWORD dwFlags, wchar_t* lpExeName, DWORD* lpdwSize);
@@ -29,31 +30,27 @@ local SCENE_EVENT_DEBOUNCE_MS = 200
 local LOCALE_BASENAME = "Source Switcher"
 local default_loc = nil
 local current_loc = nil
-local game_source_name = ""
+local game_sources_str = ""
 local display_source_name = ""
 local window_sources_str = ""
 local switcher_enabled = false
 local stretch_enabled = false
 local display_check_enabled = false
 local active = false
-local game_item, display_item = nil, nil
+local games = {}
+local display_item = nil
 local window_items = {}
-local hooked_ok, unhooked_ok = false, false
-local signals_handler = nil
-local signals_source_ref = nil
-local detach_managed_sources
+local capture_changed = false
+local reset_started = nil
 local cancel_display_check
-local resetting = false
-local reset_start_time = 0
 local last_foreground_hwnd = nil
 local pending_visibility_check = false
-local is_captured = false
 local blacklist = {}
 local blacklist_str_val = ""
 local blacklist_active = false
 local scene_blacklist = {}
 local scene_blacklist_str_val = ""
-local hidden_game_by_scene = {}
+local hidden_games_by_scene = {}
 local current_scene_name_cache = ""
 local current_scene_uuid_cache = ""
 local obs_fully_loaded = false
@@ -61,7 +58,6 @@ local initialized = false
 local display_check_pending = nil
 local scene_change_callback = nil
 local scene_change_connected = false
-local window_sources_data = {}
 local scene_sources_signals = {}
 local needs_refresh = false
 local needs_display_check = false
@@ -71,6 +67,37 @@ local last_scene_refresh_ms = 0
 local current_scene_handler = nil
 local current_scene_source_ref = nil
 local scene_item_modified_cb = nil
+
+-- The native callback only marks the scene dirty while OBS holds its lock.
+ffi.cdef[[
+    void *LoadLibraryW(const unsigned short*);
+    void *GetProcAddress(void*, const char*);
+    int FreeLibrary(void*);
+    typedef void *(*watch_fn)(const char*);
+    typedef int (*changed_fn)(void*);
+    typedef void (*unwatch_fn)(void*);
+]]
+local watch_module, watch, changed, unwatch, scene_watch
+
+local function load_scene_watch()
+    local path = (script_path():match("(.*[/\\])") or "") .. "SceneWatch.dll"
+    local wide = ffi.new("unsigned short[?]", #path + 1)
+    if kernel32.MultiByteToWideChar(65001, 0, path, -1, wide, #path + 1) ~= 0 then
+        watch_module = kernel32.LoadLibraryW(wide)
+    end
+    if watch_module ~= nil then
+        local a = kernel32.GetProcAddress(watch_module, "watch_scene")
+        local b = kernel32.GetProcAddress(watch_module, "scene_changed")
+        local c = kernel32.GetProcAddress(watch_module, "unwatch_scene")
+        if a ~= nil and b ~= nil and c ~= nil then
+            watch = ffi.cast("watch_fn", a)
+            changed = ffi.cast("changed_fn", b)
+            unwatch = ffi.cast("unwatch_fn", c)
+            return
+        end
+    end
+    obs.script_log(obs.LOG_WARNING, "SceneWatch.dll unavailable, using Lua scene signals")
+end
 
 local function now_ms()
     return tonumber(kernel32.GetTickCount64())
@@ -113,14 +140,6 @@ local function get_canvas_size()
         return 1920, 1080
     end
     return vi.base_width, vi.base_height
-end
-
-local function get_current_scene()
-    local src = obs.obs_frontend_get_current_scene()
-    if src == nil then return nil end
-    local scene = obs.obs_scene_from_source(src)
-    obs.obs_source_release(src)
-    return scene
 end
 
 local function get_current_scene_name()
@@ -180,42 +199,21 @@ local function apply_stretch_to_item(item)
 end
 
 local function set_visible(item, visible)
-    if item == nil then return end
-    obs.obs_sceneitem_set_visible(item, visible)
-    if visible and item == game_item then
-        hidden_game_by_scene[current_scene_key()] = nil
+    if item and obs.obs_sceneitem_visible(item) ~= visible then
+        obs.obs_sceneitem_set_visible(item, visible)
     end
 end
 
-local function show_game()
-    set_visible(game_item, true)
-    set_visible(display_item, false)
-    for _, item in pairs(window_items) do
-        set_visible(item, false)
+local function source_names(str)
+    local names, seen = {}, {}
+    for value in str:gmatch("[^,]+") do
+        local name = value:match("^%s*(.-)%s*$")
+        if name ~= "" and not seen[name] then
+            seen[name] = true
+            table.insert(names, name)
+        end
     end
-end
-
-local function show_display()
-    set_visible(game_item, false)
-    set_visible(display_item, true)
-    for _, item in pairs(window_items) do
-        set_visible(item, false)
-    end
-end
-
-local function show_windows(active_items)
-    set_visible(display_item, false)
-    for name, item in pairs(window_items) do
-        set_visible(item, active_items[name] == true)
-    end
-end
-
-local function show_both_game_display()
-    set_visible(game_item, true)
-    set_visible(display_item, true)
-    for _, item in pairs(window_items) do
-        set_visible(item, false)
-    end
+    return names
 end
 
 local function get_process_name_from_hwnd(hwnd)
@@ -256,235 +254,112 @@ local function get_window_source_process(source)
     end
 end
 
-local function hide_game_if_visible()
-    if not game_item then return end
-    if obs.obs_sceneitem_visible(game_item) then
-        set_visible(game_item, false)
-        hidden_game_by_scene[current_scene_key()] = true
+local function set_game_visible(game, visible)
+    local key = current_scene_key()
+    local hidden = hidden_games_by_scene[key]
+    if visible then
+        if hidden then
+            hidden[game.name] = nil
+            if not next(hidden) then hidden_games_by_scene[key] = nil end
+        end
+    elseif obs.obs_sceneitem_visible(game.item) then
+        hidden = hidden or {}
+        hidden[game.name] = true
+        hidden_games_by_scene[key] = hidden
     end
+    set_visible(game.item, visible)
 end
 
-local function show_game_if_hidden_by_script()
-    if not game_item then return end
-    if hidden_game_by_scene[current_scene_key()] then
-        set_visible(game_item, true)
-    end
-end
-
-local function apply_visibility_state()
-    if not game_item and not display_item and not next(window_items) then
-        return
-    end
-    if resetting then
-        if game_item then hide_game_if_visible() end
-        if not active then return end
-        local current_hwnd = user32.GetForegroundWindow()
-        local current_proc = get_process_name_from_hwnd(current_hwnd)
-        local matching_windows = {}
-        for name, data in pairs(window_sources_data) do
-            if data.process and data.process == current_proc then
-                matching_windows[name] = true
-            end
-        end
-        if next(matching_windows) then
-            set_visible(display_item, false)
-            for name, item in pairs(window_items) do
-                set_visible(item, matching_windows[name] == true)
-            end
-            if stretch_enabled then
-                for name in pairs(matching_windows) do
-                    apply_stretch_to_item(window_items[name])
-                end
-            end
-        else
-            set_visible(display_item, display_item ~= nil)
-            for _, item in pairs(window_items) do
-                set_visible(item, false)
-            end
-            if stretch_enabled then
-                apply_stretch_to_item(display_item)
-            end
-        end
-        return
-    end
-    local current_hwnd = user32.GetForegroundWindow()
-    local current_proc = get_process_name_from_hwnd(current_hwnd)
-    local blacklist_hit = false
-    if current_proc then
-        blacklist_hit = blacklist[current_proc] == true
-    end
+local function apply_visibility_state(process)
     if not active then
-        if not game_item then return end
-        if blacklist_hit then
-            hide_game_if_visible()
-        else
-            show_game_if_hidden_by_script()
-        end
-        return
-    end
-    local matching_windows = {}
-    for name, data in pairs(window_sources_data) do
-        if data.process and data.process == current_proc then
-            matching_windows[name] = true
-        end
-    end
-    if blacklist_hit then
-        hide_game_if_visible()
-        if next(matching_windows) then
-            show_windows(matching_windows)
-            if stretch_enabled then
-                for name in pairs(matching_windows) do
-                    apply_stretch_to_item(window_items[name])
-                end
-            end
-        else
-            show_display()
-            if stretch_enabled then
-                apply_stretch_to_item(display_item)
+        local hidden = hidden_games_by_scene[current_scene_key()]
+        for _, game in ipairs(games) do
+            if blacklist_active then
+                set_game_visible(game, false)
+            elseif hidden and hidden[game.name] then
+                set_game_visible(game, true)
             end
         end
         return
     end
-    if next(matching_windows) then
-        if game_item and is_captured then
-            show_game()
-            if stretch_enabled then
-                apply_stretch_to_item(game_item)
-            end
-        else
-            show_windows(matching_windows)
-            if stretch_enabled then
-                for name in pairs(matching_windows) do
-                    apply_stretch_to_item(window_items[name])
-                end
-            end
+
+    -- A late hook during a focus change belongs to the same reset.
+    local winner
+    for _, game in ipairs(games) do
+        if game.captured then
+            winner = game
+            break
         end
-        return
     end
-    if game_item and is_captured then
-        show_game()
-        if stretch_enabled then
-            apply_stretch_to_item(game_item)
+    if not winner then reset_started = nil end
+    local can_capture = not blacklist_active and not reset_started
+    if not can_capture then winner = nil end
+    for _, game in ipairs(games) do
+        local visible = can_capture and (not winner or winner == game)
+        set_game_visible(game, visible)
+        if visible and stretch_enabled and (winner or not display_item) then
+            apply_stretch_to_item(game.item)
         end
-        return
     end
-    if game_item and display_item then
-        show_both_game_display()
-    elseif game_item then
-        set_visible(game_item, true)
-        set_visible(display_item, false)
-        for _, item in pairs(window_items) do
-            set_visible(item, false)
+
+    local show_display = not winner
+    for _, window in pairs(window_items) do
+        local visible = not winner and window.process == process
+        set_visible(window.item, visible)
+        if visible then
+            show_display = false
+            if stretch_enabled then apply_stretch_to_item(window.item) end
         end
-        if stretch_enabled then
-            apply_stretch_to_item(game_item)
-        end
-    elseif display_item then
-        set_visible(game_item, false)
-        set_visible(display_item, true)
-        for _, item in pairs(window_items) do
-            set_visible(item, false)
-        end
-        if stretch_enabled then
-            apply_stretch_to_item(display_item)
-        end
-    else
-        for _, item in pairs(window_items) do
-            set_visible(item, false)
-        end
+    end
+    set_visible(display_item, show_display)
+    if display_item and show_display and stretch_enabled and (not can_capture or #games == 0) then
+        apply_stretch_to_item(display_item)
     end
 end
 
-local function on_hooked()
-    is_captured = true
-    if active then
-        resetting = false
+local function connect_game(game)
+    game.on_hooked = function()
+        game.captured = true
+        capture_changed = true
     end
-    if game_item then
-        apply_visibility_state()
+    game.on_unhooked = function()
+        game.captured = false
+        capture_changed = true
     end
-end
-
-local function on_unhooked()
-    is_captured = false
-    if active then
-        resetting = false
-    end
-    if game_item then
-        apply_visibility_state()
+    obs.signal_handler_connect(game.handler, "hooked", game.on_hooked)
+    obs.signal_handler_connect(game.handler, "unhooked", game.on_unhooked)
+    if obs.obs_source_get_width(game.source) > 0 and obs.obs_source_get_height(game.source) > 0 then
+        game.captured = true
     end
 end
 
-local function disconnect_signals_switcher()
-    if signals_handler then
-        if hooked_ok then
-            pcall(obs.signal_handler_disconnect, signals_handler, "hooked", on_hooked)
-        end
-        if unhooked_ok then
-            pcall(obs.signal_handler_disconnect, signals_handler, "unhooked", on_unhooked)
-        end
+local function start_reset()
+    if not reset_started and #games > 0 then
+        reset_started = now_ms()
     end
-    hooked_ok = false
-    unhooked_ok = false
-    signals_handler = nil
-    if signals_source_ref then
-        pcall(obs.obs_source_release, signals_source_ref)
-        signals_source_ref = nil
-    end
-end
-
-local function connect_signals_switcher()
-    if game_item == nil then return end
-    local source = obs.obs_sceneitem_get_source(game_item)
-    if source == nil then return end
-    local handler = obs.obs_source_get_signal_handler(source)
-    if not handler then return end
-    local ref = obs.obs_source_get_ref and obs.obs_source_get_ref(source) or nil
-    if not ref then return end
-    if signals_handler ~= handler then
-        disconnect_signals_switcher()
-        signals_handler = handler
-    end
-    if signals_source_ref then
-        pcall(obs.obs_source_release, ref)
-    else
-        signals_source_ref = ref
-    end
-    if not hooked_ok then
-        obs.signal_handler_connect(handler, "hooked", on_hooked)
-        hooked_ok = true
-    end
-    if not unhooked_ok then
-        obs.signal_handler_connect(handler, "unhooked", on_unhooked)
-        unhooked_ok = true
-    end
-end
-
-local function start_reset(force)
-    if not game_item then return end
-    if not is_captured then return end
-    if not force then
-        if not active then return end
-        if blacklist_active then return end
-    end
-    if not resetting then
-        resetting = true
-        reset_start_time = now_ms()
-    else
-        reset_start_time = now_ms()
-    end
-    hide_game_if_visible()
 end
 
 local function check_reset_timeout()
-    if not resetting then return end
-    if now_ms() - reset_start_time >= RESET_DELAY_MS then
-        resetting = false
-        if is_captured then
-            is_captured = false
-        end
-        apply_visibility_state()
+    if not reset_started or now_ms() - reset_started < RESET_DELAY_MS then return end
+    reset_started = nil
+    for _, game in ipairs(games) do
+        game.captured = false
     end
+    capture_changed = true
+end
+
+local function clear_games()
+    for _, game in ipairs(games) do
+        if game.on_hooked then
+            obs.signal_handler_disconnect(game.handler, "hooked", game.on_hooked)
+            obs.signal_handler_disconnect(game.handler, "unhooked", game.on_unhooked)
+        end
+        release_sceneitem(game.item)
+        obs.obs_source_release(game.source)
+    end
+    games = {}
+    reset_started = nil
+    capture_changed = false
 end
 
 local function clear_window_sources_data()
@@ -499,31 +374,27 @@ local function clear_window_sources_data()
         end
     end
     scene_sources_signals = {}
-    window_sources_data = {}
-    for _, item in pairs(window_items) do
-        release_sceneitem(item)
+    for _, window in pairs(window_items) do
+        release_sceneitem(window.item)
     end
     window_items = {}
 end
 
 local function teardown_active_switcher()
-    disconnect_signals_switcher()
+    clear_games()
     clear_window_sources_data()
-    release_sceneitem(game_item)
     release_sceneitem(display_item)
     active = false
-    resetting = false
     blacklist_active = false
-    game_item = nil
     display_item = nil
 end
 
 local function on_scene_item_modified(cd)
-    teardown_active_switcher()
     needs_refresh = true
 end
 
 local function disconnect_scene_signals()
+    if scene_watch ~= nil then unwatch(scene_watch); scene_watch = nil end
     if current_scene_handler and scene_item_modified_cb then
         obs.signal_handler_disconnect(current_scene_handler, "item_add", scene_item_modified_cb)
         obs.signal_handler_disconnect(current_scene_handler, "item_remove", scene_item_modified_cb)
@@ -540,6 +411,10 @@ local function connect_scene_signals(scene)
     disconnect_scene_signals()
     local source = obs.obs_scene_get_source(scene)
     if not source then return end
+    if watch and obs.obs_source_get_uuid then
+        scene_watch = watch(obs.obs_source_get_uuid(source))
+        if scene_watch ~= nil then return end
+    end
     local ref = obs.obs_source_get_ref and obs.obs_source_get_ref(source) or nil
     if not ref then return end
     local handler = obs.obs_source_get_signal_handler(source)
@@ -554,76 +429,61 @@ local function connect_scene_signals(scene)
     obs.signal_handler_connect(current_scene_handler, "item_remove", scene_item_modified_cb)
 end
 
-local function init_switcher_items()
-    local scene = get_current_scene()
-    if not scene then return false end
+local function init_switcher_items(scene)
     connect_scene_signals(scene)
-    release_sceneitem(game_item)
-    if game_source_name ~= "" then
-        game_item = retain_sceneitem(obs.obs_scene_find_source(scene, game_source_name))
-    else
-        game_item = nil
-    end
-    if not active then
-        return game_item ~= nil
-    end
-    release_sceneitem(display_item)
-    if display_source_name ~= "" then
-        display_item = retain_sceneitem(obs.obs_scene_find_source(scene, display_source_name))
-    else
-        display_item = nil
-    end
-    clear_window_sources_data()
+    -- Lua enumeration retains each item until sceneitem_list_release. Lookups
+    -- by name alone return borrowed items that can disappear during a refresh.
     local enum_items = obs.obs_scene_enum_items(scene)
-    if enum_items then
-        for _, item in ipairs(enum_items) do
-            local source = obs.obs_sceneitem_get_source(item)
-            if source then
-                local handler = obs.obs_source_get_signal_handler(source)
-                local ref = obs.obs_source_get_ref and obs.obs_source_get_ref(source) or nil
-                if ref then
-                    if not handler or scene_sources_signals[source] then
-                        pcall(obs.obs_source_release, ref)
-                    else
-                        local cb = function()
-                            needs_refresh = true
-                        end
-                        obs.signal_handler_connect(handler, "update", cb)
-                        obs.signal_handler_connect(handler, "rename", cb)
-                        scene_sources_signals[source] = { cb = cb, ref = ref }
-                    end
-                end
-            end
+    if not enum_items then active = false; return end
+    local items = {}
+    for _, item in ipairs(enum_items) do
+        local source = obs.obs_sceneitem_get_source(item)
+        if source then
+            local name = obs.obs_source_get_name(source)
+            if name and not items[name] then items[name] = item end
         end
-        obs.sceneitem_list_release(enum_items)
     end
-    for name in string.gmatch(window_sources_str, "[^,]+") do
-        local trimmed = name:match("^%s*(.-)%s*$")
-        if trimmed and trimmed ~= "" then
-            local item = obs.obs_scene_find_source(scene, trimmed)
-            if item then
-                local source = obs.obs_sceneitem_get_source(item)
-                if source then
-                    local proc = get_window_source_process(source)
-                    if proc then
-                        window_sources_data[trimmed] = { process = proc }
-                        release_sceneitem(window_items[trimmed])
-                        window_items[trimmed] = retain_sceneitem(item)
-                    end
-                end
+    for _, name in ipairs(source_names(game_sources_str)) do
+        local item = items[name]
+        local source = item and obs.obs_sceneitem_get_source(item)
+        if source and obs.obs_source_get_id(source) == "game_capture" then
+            local handler = obs.obs_source_get_signal_handler(source)
+            local ref = handler and obs.obs_source_get_ref(source)
+            if ref then
+                table.insert(games, { name = name, item = retain_sceneitem(item), source = ref, handler = handler })
             end
         end
     end
-    local window_count = 0
-    for _ in pairs(window_sources_data) do window_count = window_count + 1 end
-    local valid = (window_count >= 1) or (game_item ~= nil and display_item ~= nil)
-    if not valid then
-        clear_window_sources_data()
-        release_sceneitem(display_item)
-        display_item = nil
-        return false
+    if not active then obs.sceneitem_list_release(enum_items); return end
+    for _, item in ipairs(enum_items) do
+        local source = obs.obs_sceneitem_get_source(item)
+        if source and not scene_sources_signals[source] then
+            local handler = obs.obs_source_get_signal_handler(source)
+            local ref = handler and obs.obs_source_get_ref(source)
+            if ref then
+                local cb = function() needs_refresh = true end
+                obs.signal_handler_connect(handler, "update", cb)
+                obs.signal_handler_connect(handler, "rename", cb)
+                scene_sources_signals[source] = { cb = cb, ref = ref }
+            end
+        end
     end
-    return true
+    for _, name in ipairs(source_names(window_sources_str)) do
+        local item = items[name]
+        local source = item and obs.obs_sceneitem_get_source(item)
+        if source and obs.obs_source_get_id(source) == "window_capture" then
+            local process = get_window_source_process(source)
+            if process then
+                window_items[name] = { item = retain_sceneitem(item), process = process }
+            end
+        end
+    end
+    if #games == 0 and not next(window_items) then
+        active = false
+    elseif display_source_name ~= "" then
+        display_item = retain_sceneitem(items[display_source_name])
+    end
+    obs.sceneitem_list_release(enum_items)
 end
 
 local function update_blacklist(blacklist_str)
@@ -659,76 +519,30 @@ local function is_current_scene_blacklisted()
     return scene_blacklist[name] == true
 end
 
-local function update_blacklist_active()
-    last_foreground_hwnd = user32.GetForegroundWindow()
-    pending_visibility_check = false
-    blacklist_active = false
-    if not last_foreground_hwnd then return end
-    local proc_name = get_process_name_from_hwnd(last_foreground_hwnd)
-    if proc_name and blacklist[proc_name] then
-        blacklist_active = true
-    end
-end
-
-local function init_blacklist_items()
-    local scene = get_current_scene()
-    if not scene then return false end
-    connect_scene_signals(scene)
-    release_sceneitem(game_item)
-    if game_source_name ~= "" then
-        game_item = retain_sceneitem(obs.obs_scene_find_source(scene, game_source_name))
-    else
-        game_item = nil
-    end
-    return game_item ~= nil
-end
-
 local function refresh_switcher()
     cancel_display_check()
+    disconnect_scene_signals()
+    teardown_active_switcher()
     current_scene_name_cache = get_current_scene_name() or ""
     current_scene_uuid_cache = get_current_scene_uuid() or ""
-    local scene_blacklisted = is_current_scene_blacklisted()
-    local switcher_active = switcher_enabled and not scene_blacklisted
-
-    disconnect_signals_switcher()
-    disconnect_scene_signals()
-    clear_window_sources_data()
-    release_sceneitem(game_item)
-    release_sceneitem(display_item)
-    active = false
-    resetting = false
-    game_item = nil
-    display_item = nil
-    is_captured = false
-
-    if not switcher_active then
-        init_blacklist_items()
-        update_blacklist_active()
-        apply_visibility_state()
-        return
-    end
-
-    active = true
-    local ok = init_switcher_items()
-    if not ok then
-        active = false
-    end
-    if game_item then
-        connect_signals_switcher()
-        local source = obs.obs_sceneitem_get_source(game_item)
-        if source then
-            local w = obs.obs_source_get_width(source)
-            local h = obs.obs_source_get_height(source)
-            if w > 0 and h > 0 then
-                is_captured = true
-                start_reset(true)
-            else
-                is_captured = false
-            end
+    local src = obs.obs_frontend_get_current_scene()
+    if not src then return end
+    local scene = obs.obs_scene_from_source(src)
+    if not scene then obs.obs_source_release(src); return end
+    active = switcher_enabled and not is_current_scene_blacklisted()
+    init_switcher_items(scene)
+    obs.obs_source_release(src)
+    if active then
+        for _, game in ipairs(games) do
+            connect_game(game)
         end
+        start_reset()
     end
-    update_blacklist_active()
-    apply_visibility_state()
+    last_foreground_hwnd = user32.GetForegroundWindow()
+    pending_visibility_check = false
+    local process = get_process_name_from_hwnd(last_foreground_hwnd)
+    blacklist_active = blacklist[process] == true
+    apply_visibility_state(process)
 end
 
 local function release_pending_item(pending)
@@ -750,13 +564,10 @@ end
 
 local function check_display_source()
     cancel_display_check()
-    if not switcher_enabled then return end
-    if is_current_scene_blacklisted() then return end
+    if not active then return end
     if not display_check_enabled then return end
     if display_source_name == nil or display_source_name == "" then return end
-    local scene = get_current_scene()
-    if not scene then return end
-    local item = obs.obs_scene_find_source(scene, display_source_name)
+    local item = display_item
     if not item then return end
     if type(obs.obs_sceneitem_addref) ~= "function" then return end
     obs.obs_sceneitem_addref(item)
@@ -867,6 +678,10 @@ local function on_scene_changed(event, data)
     end
 end
 function script_tick(seconds)
+    if scene_watch ~= nil and changed(scene_watch) ~= 0 then
+        needs_refresh = true
+        cancel_display_check()
+    end
     tick_display_check()
     if not obs_fully_loaded then
         return
@@ -896,40 +711,31 @@ function script_tick(seconds)
             check_display_source()
         end
     end
-    if not active and not game_item then return end
-    local current_hwnd = user32.GetForegroundWindow()
-    if current_hwnd ~= last_foreground_hwnd then
-        pending_visibility_check = true
-    end
-    if pending_visibility_check then
-        local proc_name = nil
-        local proc_unknown = false
-        if is_valid_hwnd(current_hwnd) then
-            proc_name = get_process_name_from_hwnd(current_hwnd)
-            if proc_name == nil then
-                proc_unknown = true
-            end
-        end
-        if not proc_unknown then
-            pending_visibility_check = false
-            last_foreground_hwnd = current_hwnd
-            local new_blacklist_active = (proc_name and blacklist[proc_name] == true) or false
-            if new_blacklist_active ~= blacklist_active then
-                blacklist_active = new_blacklist_active
-            end
-            if active and game_item and not blacklist_active and is_captured then
-                start_reset()
-            end
-            apply_visibility_state()
-        end
-    end
+    if not active and #games == 0 then return end
     check_reset_timeout()
+    local current_hwnd = user32.GetForegroundWindow()
+    local focus_changed = current_hwnd ~= last_foreground_hwnd
+    if focus_changed or pending_visibility_check or capture_changed then
+        local process = get_process_name_from_hwnd(current_hwnd)
+        if is_valid_hwnd(current_hwnd) and not process and focus_changed and not capture_changed then return end
+        if process or not is_valid_hwnd(current_hwnd) then
+            last_foreground_hwnd = current_hwnd
+        end
+        pending_visibility_check = false
+        capture_changed = false
+        blacklist_active = blacklist[process] == true
+        if active and (focus_changed or blacklist_active) then
+            start_reset()
+        end
+        apply_visibility_state(process)
+    end
 end
 
 function script_load(settings)
+    load_scene_watch()
     init_locale()
     if settings then
-        game_source_name = obs.obs_data_get_string(settings, "game_source") or ""
+        game_sources_str = obs.obs_data_get_string(settings, "game_source") or ""
         display_source_name = obs.obs_data_get_string(settings, "display_source") or ""
         window_sources_str = obs.obs_data_get_string(settings, "window_sources") or ""
         switcher_enabled = obs.obs_data_get_bool(settings, "switcher_enabled")
@@ -954,7 +760,7 @@ function script_load(settings)
 end
 
 function script_save(settings)
-    obs.obs_data_set_string(settings, "game_source", game_source_name)
+    obs.obs_data_set_string(settings, "game_source", game_sources_str)
     obs.obs_data_set_string(settings, "display_source", display_source_name)
     obs.obs_data_set_string(settings, "window_sources", window_sources_str)
     obs.obs_data_set_bool(settings, "switcher_enabled", switcher_enabled)
@@ -964,25 +770,10 @@ function script_save(settings)
     obs.obs_data_set_string(settings, "scene_blacklist", scene_blacklist_str_val)
 end
 
-detach_managed_sources = function()
-    cancel_display_check()
-    disconnect_signals_switcher()
-    disconnect_scene_signals()
-    clear_window_sources_data()
-    release_sceneitem(game_item)
-    release_sceneitem(display_item)
-    active = false
-    resetting = false
-    blacklist_active = false
-    is_captured = false
-    game_item = nil
-    display_item = nil
-end
-
 function script_update(settings)
     if not settings then return end
     local was_switcher_enabled = switcher_enabled
-    local new_game_name = obs.obs_data_get_string(settings, "game_source") or ""
+    local new_game_sources = obs.obs_data_get_string(settings, "game_source") or ""
     local new_display_name = obs.obs_data_get_string(settings, "display_source") or ""
     local new_window_sources = obs.obs_data_get_string(settings, "window_sources") or ""
     local new_blacklist_str = obs.obs_data_get_string(settings, "blacklist") or ""
@@ -994,8 +785,8 @@ function script_update(settings)
     local current_scene_was_blacklisted = scene_blacklist[current_scene_name] == true
     local current_scene_blacklist_changed = false
     local needs_heavy_reinit = false
-    if new_game_name ~= game_source_name then
-        game_source_name = new_game_name
+    if new_game_sources ~= game_sources_str then
+        game_sources_str = new_game_sources
         needs_heavy_reinit = true
     end
     if new_display_name ~= display_source_name then
@@ -1048,7 +839,10 @@ function script_unload()
         scene_change_connected = false
         scene_change_callback = nil
     end
-    detach_managed_sources()
+    cancel_display_check()
+    disconnect_scene_signals()
+    teardown_active_switcher()
+    if watch_module ~= nil then kernel32.FreeLibrary(watch_module); watch_module = nil end
     if default_loc then pcall(obs.obs_data_release, default_loc); default_loc = nil end
     if current_loc then pcall(obs.obs_data_release, current_loc); current_loc = nil end
 end
@@ -1069,7 +863,7 @@ function script_properties()
     end
 
     add_field("display_source", "DisplaySource")
-    add_field("game_source", "GameSource")
+    add_field("game_source", "GameSources")
     add_field("window_sources", "WindowSources")
     add_field("blacklist", "Blacklist")
     add_field("scene_blacklist", "SceneBlacklist")

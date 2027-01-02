@@ -1,3 +1,6 @@
+local ffi = require("ffi")
+ffi.cdef[[unsigned long GetCurrentProcessId(void);]]
+local ipc_suffix = "_" .. tostring(ffi.C.GetCurrentProcessId())
 local obs = obslua
 local LOCALE_BASENAME = "Smart File Organizer"
 local MOVE_DEADLINE_MS = 30000
@@ -7,17 +10,14 @@ local AUTO_SPLIT_GRACE_MS = 3000
 local PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 local CP_UTF8 = 65001
 local MAX_PATH_CHARS = 32768
-local GENERIC_READ = 0x80000000
-local OPEN_EXISTING = 3
-local FILE_ATTRIBUTE_NORMAL = 0x80
-local BRIDGE_NAME = "Local\\OBS_SFO_Bridge_v1"
+local BRIDGE_NAME = "Local\\OBS_SFO_Bridge_v1" .. ipc_suffix
 local BRIDGE_HEADER = 8
 local BRIDGE_SLOT = 1024
 local BRIDGE_SLOTS = 128
 local BRIDGE_TOTAL = BRIDGE_HEADER + BRIDGE_SLOT * BRIDGE_SLOTS
-local STATUS_NAME = "Local\\OBS_SFO_Status_v1"
+local STATUS_NAME = "Local\\OBS_SFO_Status_v1" .. ipc_suffix
 local STATUS_SIZE = 16
-local MOVED_NAME = "Local\\OBS_SFO_Moved_v1"
+local MOVED_NAME = "Local\\OBS_SFO_Moved_v1" .. ipc_suffix
 local MOVED_HEADER = 8
 local MOVED_SLOT = 2048
 local MOVED_SLOTS = 128
@@ -58,7 +58,6 @@ local STATE = {
     moved_hdr = nil
 }
 
-local ffi = require("ffi")
 ffi.cdef[[
     typedef void* HANDLE;
     typedef void* HWND;
@@ -71,7 +70,6 @@ ffi.cdef[[
     DWORD GetWindowThreadProcessId(HWND hWnd, DWORD* lpdwProcessId);
     HANDLE OpenProcess(DWORD dwDesiredAccess, BOOL bInheritHandle, DWORD dwProcessId);
     BOOL CloseHandle(HANDLE hObject);
-    BOOL MoveFileW(LPCWSTR existing, LPCWSTR destination);
     BOOL QueryFullProcessImageNameW(HANDLE hProcess, DWORD dwFlags, unsigned short* lpExeName, DWORD* lpdwSize);
     int MultiByteToWideChar(UINT CodePage, DWORD dwFlags, const char* lpMultiByteStr, int cbMultiByte, unsigned short* lpWideCharStr, int cchWideChar);
     int WideCharToMultiByte(UINT CodePage, DWORD dwFlags, const unsigned short* lpWideCharStr, int cchWideChar, char* lpMultiByteStr, int cbMultiByte, const char* lpDefaultChar, int* lpUsedDefaultChar);
@@ -85,12 +83,68 @@ ffi.cdef[[
     BOOL UnmapViewOfFile(void*);
 ]]
 
+-- The frontend returns bstrdup() strings. OBS 33.1's Lua wrapper does not
+-- mark these getters as %newobject, so copy and release the native result.
+ffi.cdef[[
+    char *obs_frontend_get_last_recording(void);
+    char *obs_frontend_get_last_replay(void);
+    char *obs_frontend_get_last_screenshot(void);
+    void bfree(void *);
+]]
+local frontend = ffi.load("obs-frontend-api")
+local libobs = ffi.load("obs")
+local function last_path(getter)
+    local ptr = getter()
+    if ptr == nil then return nil end
+    local path = ffi.string(ptr)
+    libobs.bfree(ptr)
+    return path
+end
+
 local kernel32 = ffi.load("kernel32")
 local user32 = ffi.load("user32")
 local version_dll = ffi.load("version")
 local bridge_handle = nil
 local bridge_view = nil
 local bridge_hdr = nil
+
+-- The native callback only marks the scene dirty while OBS holds its lock.
+ffi.cdef[[
+    void *LoadLibraryW(const unsigned short*);
+    void *GetProcAddress(void*, const char*);
+    int FreeLibrary(void*);
+    typedef void *(*start_move_fn)(LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR);
+    typedef int (*finish_move_fn)(void*, int);
+    typedef void *(*watch_fn)(const char*);
+    typedef int (*changed_fn)(void*);
+    typedef void (*unwatch_fn)(void*);
+]]
+local watch_module, watch, changed, unwatch, scene_watch
+local start_move, finish_move
+
+local function load_helper()
+    local path = (script_path():match("(.*[/\\])") or "") .. "SFOHelper.dll"
+    local wide = ffi.new("unsigned short[?]", #path + 1)
+    if kernel32.MultiByteToWideChar(65001, 0, path, -1, wide, #path + 1) ~= 0 then
+        watch_module = kernel32.LoadLibraryW(wide)
+    end
+    if watch_module ~= nil then
+        local a = kernel32.GetProcAddress(watch_module, "watch_scene")
+        local b = kernel32.GetProcAddress(watch_module, "scene_changed")
+        local c = kernel32.GetProcAddress(watch_module, "unwatch_scene")
+        local start = kernel32.GetProcAddress(watch_module, "start_move")
+        local finish = kernel32.GetProcAddress(watch_module, "finish_move")
+        if a ~= nil and b ~= nil and c ~= nil and start ~= nil and finish ~= nil then
+            start_move = ffi.cast("start_move_fn", start)
+            finish_move = ffi.cast("finish_move_fn", finish)
+            watch = ffi.cast("watch_fn", a)
+            changed = ffi.cast("changed_fn", b)
+            unwatch = ffi.cast("unwatch_fn", c)
+            return
+        end
+    end
+    obs.script_log(obs.LOG_ERROR, "SFOHelper.dll unavailable, sorting disabled")
+end
 
 local function bridge_wide(s)
     local b = ffi.new("unsigned short[?]", #s + 1)
@@ -387,62 +441,16 @@ local function sanitize_folder_name(value)
     return name ~= "" and name or nil
 end
 
-local function file_exists(path)
-    return obs.os_file_exists(path)
-end
-
-local function recursive_mkdir(path)
-    path = normalize_slashes(path)
-    local current = ""
-    if path:sub(1, 2) == "//" then
-        current = "//"
-    elseif path:sub(1, 1) == "/" then
-        current = "/"
-    end
-    for part in path:gmatch("[^/]+") do
-        if part:match("^%a:$") and current == "" then
-            current = part
-        elseif current == "" or current == "/" or current == "//" then
-            current = current .. part
-        else
-            current = current .. "/" .. part
-        end
-        if not file_exists(current) then
-            obs.os_mkdir(current)
-        end
-    end
-    return file_exists(path)
-end
-
 local function path_is_inside(path, directory)
     local source = normalize_slashes(path):lower()
     local target = normalize_slashes(directory):lower():gsub("/+$", "")
     return source == target or source:sub(1, #target + 1) == target .. "/"
 end
 
-local function uniquify_path(path)
-    if not file_exists(path) then return path end
+local function numbered_path(path, index)
+    if not index then return path end
     local stem, extension = path:match("^(.*)(%.[^./\\]+)$")
-    if not stem then
-        stem, extension = path, ""
-    end
-    for index = 2, 999 do
-        local candidate = stem .. " (" .. index .. ")" .. extension
-        if not file_exists(candidate) then return candidate end
-    end
-    return stem .. " (" .. os.time() .. ")" .. extension
-end
-
-local function is_file_unlocked(path)
-    local ok, result = pcall(function()
-        local wpath = utf8_to_wide(normalize_slashes(path):gsub("/", "\\"))
-        if not wpath then return true end
-        local handle = kernel32.CreateFileW(wpath, GENERIC_READ, 0, nil, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nil)
-        if invalid_handle(handle) then return false end
-        kernel32.CloseHandle(handle)
-        return true
-    end)
-    return ok and result or true
+    return (stem or path) .. " (" .. index .. ")" .. (extension or "")
 end
 
 local product_cache = {}
@@ -737,6 +745,7 @@ local function release_source_signals()
     STATE.source_signals = {}
     STATE.source_exe = {}
     STATE.game_capture_exes = {}
+    if scene_watch ~= nil then unwatch(scene_watch); scene_watch = nil end
     if STATE.scene_item_source then
         if STATE.scene_item_handler and STATE.scene_item_cb then
             pcall(function()
@@ -766,8 +775,11 @@ local function subscribe_scene_items()
         return
     end
     local cb = mark_source_refresh_pending
-    obs.signal_handler_connect(handler, "item_add", cb)
-    obs.signal_handler_connect(handler, "item_remove", cb)
+    if watch and obs.obs_source_get_uuid then scene_watch = watch(obs.obs_source_get_uuid(scene)) end
+    if scene_watch == nil then
+        obs.signal_handler_connect(handler, "item_add", cb)
+        obs.signal_handler_connect(handler, "item_remove", cb)
+    end
     obs.signal_handler_connect(handler, "rename", cb)
     STATE.scene_item_source = scene
     STATE.scene_item_handler = handler
@@ -776,6 +788,7 @@ end
 
 local function rescan_sources()
     release_source_signals()
+    subscribe_scene_items()
     local captured = {}
     local items, scene_source = current_scene_items()
     if items then
@@ -829,7 +842,6 @@ local function rescan_sources()
         obs.obs_source_release(scene_source)
     end
     STATE.window_capture_exes = captured
-    subscribe_scene_items()
     rebuild_captured_exes()
     refresh_focus_now()
 end
@@ -847,33 +859,26 @@ local function queue_file(path, media_type, context, notify_split)
     return true
 end
 
-local function move_hls_pair(job, directory, folder)
-    local playlist = job.path
-    local media = playlist:sub(1, -6) .. ".ts"
-    local dest = directory .. "/" .. basename(playlist)
-    local dest_media = directory .. "/" .. basename(media)
-    if job.media_type ~= "child_replay" or not file_exists(media)
-        or file_exists(dest) or file_exists(dest_media) then
-        moved_write(playlist, basename(dirname(playlist)), 0)
-        return true
-    end
-    if not is_file_unlocked(media) then return false end
-    local src_list, dst_list = utf8_to_wide(playlist), utf8_to_wide(dest)
-    local src_ts, dst_ts = utf8_to_wide(media), utf8_to_wide(dest_media)
-    if not src_list or not dst_list or not src_ts or not dst_ts then return false end
-    if kernel32.MoveFileW(src_ts, dst_ts) == 0 then return false end
-    if kernel32.MoveFileW(src_list, dst_list) == 0 then
-        kernel32.MoveFileW(dst_ts, src_ts)
-        return false
-    end
-    moved_write(playlist, folder, 1, dest)
-    return true
-end
-
 local function process_file(job)
-    if not CONFIG.enabled then return true end
     local path = job.path
-    if not file_exists(path) then return false end
+    if job.move ~= nil then
+        local result = finish_move(job.move, 0)
+        if result == -1 then return false end
+        job.move = nil
+        if result == 1 then
+            moved_write(path, job.folder, job.moved_status, job.target)
+            return true
+        elseif result == 3 then
+            job.index = (job.index or 1) + 1
+        elseif result ~= 0 then
+            if result == 4 then obs.script_log(obs.LOG_ERROR, "SFO: HLS rollback failed for " .. path) end
+            moved_write(path, basename(dirname(path)), 0)
+            return true
+        else
+            job.retry_at = now_ms() + MOVE_RETRY_DELAY_MS
+            return false
+        end
+    end
     local context = job.context
     if not context or not context.known then
         context = snapshot_context()
@@ -899,28 +904,41 @@ local function process_file(job)
     base = normalize_slashes(base):gsub("/+$", "")
     context.base_dir = base
     local target_directory = base .. "/" .. folder
-    if not is_file_unlocked(path) then return false end
-    if path_is_inside(path, target_directory) then
-        moved_write(path, folder, job.moved_status, path)
-        return true
+    local inside = path_is_inside(path, target_directory)
+    local target = inside and path or numbered_path(target_directory .. "/" .. basename(path), job.index)
+    local src, dir = utf8_to_wide(path), utf8_to_wide(target_directory)
+    local dst, media, dest_media
+    if not inside then
+        dst = utf8_to_wide(target)
+        if not dst then return false end
+        if path:sub(-5):lower() == ".m3u8" then
+            if job.media_type ~= "child_replay" then
+                moved_write(path, basename(dirname(path)), 0)
+                return true
+            end
+            media = utf8_to_wide(path:sub(1, -6) .. ".ts")
+            dest_media = utf8_to_wide(target:sub(1, -6) .. ".ts")
+            if not media or not dest_media then return false end
+        end
     end
-    if not file_exists(target_directory) then
-        if not recursive_mkdir(target_directory) then return false end
-    end
-    if path:sub(-5):lower() == ".m3u8" then
-        return move_hls_pair(job, target_directory, folder)
-    end
-    local target = uniquify_path(target_directory .. "/" .. basename(path))
-    local result = obs.os_rename(path, target)
-    if result == 0 then
-        moved_write(path, folder, job.moved_status, target)
-        return true
-    end
-    if not file_exists(path) then
-        moved_write(path, folder, job.moved_status, target)
-        return true
-    end
+    if not src or not dir then return false end
+    job.target, job.folder = target, folder
+    job.move = start_move(src, dir, dst, media, dest_media)
+    if job.move == nil then job.retry_at = now_ms() + MOVE_RETRY_DELAY_MS end
     return false
+end
+
+local function cancel_move(job)
+    if job.move ~= nil then
+        finish_move(job.move, 1)
+        job.move = nil
+    end
+end
+
+local function clear_queue()
+    for _, job in ipairs(STATE.queue) do cancel_move(job) end
+    STATE.queue = {}
+    STATE.seen = {}
 end
 
 local function process_queue()
@@ -931,18 +949,21 @@ local function process_queue()
     while index <= #queue do
         local job = queue[index]
         if now > job.deadline then
+            local moved = job.move ~= nil and finish_move(job.move, 1) == 1
+            job.move = nil
             STATE.seen[job.path] = nil
-            local info = "OBS"
-            if job.context and job.context.base_dir then
-                info = basename(job.context.base_dir)
+            if moved then
+                moved_write(job.path, job.folder, job.moved_status, job.target)
+            else
+                moved_write(job.path, basename(dirname(job.path)), 0)
             end
-            moved_write(job.path, info, 0)
             table.remove(queue, index)
         elseif job.retry_at > now then
             index = index + 1
         else
             local ok, done = pcall(process_file, job)
             if not ok then
+                cancel_move(job)
                 STATE.seen[job.path] = nil
                 local info = "OBS"
                 if job.context and job.context.base_dir then
@@ -954,7 +975,6 @@ local function process_queue()
                 STATE.seen[job.path] = nil
                 table.remove(queue, index)
             else
-                job.retry_at = now + MOVE_RETRY_DELAY_MS
                 index = index + 1
             end
             processed = processed + 1
@@ -1006,6 +1026,35 @@ local function recording_current_file(output)
     if not path or path == "" then return nil end
     if path:match("^[%a][%w+.-]*://") then return nil end
     return path
+end
+
+-- SimpleOutput does not forward file_changed to the frontend. Keep the
+-- confirmed segment in process-local OBS data across Lua reloads.
+local SEGMENT_KEY = "Dulcet.SFO.segment.v1"
+local function segment_path(original)
+    if not original or original == "" then return original end
+    local data = obs.obs_get_private_data()
+    if not data then return original end
+    local first = obs.obs_data_get_string(data, SEGMENT_KEY .. ".first")
+    local current = obs.obs_data_get_string(data, SEGMENT_KEY)
+    obs.obs_data_release(data)
+    if first == original and current and current ~= "" then return current end
+    return original
+end
+
+local function remember_segment(path)
+    local data = obs.obs_get_private_data()
+    if not data then return end
+    if not path then
+        obs.obs_data_erase(data, SEGMENT_KEY)
+        obs.obs_data_erase(data, SEGMENT_KEY .. ".first")
+    else
+        if not obs.obs_data_has_user_value(data, SEGMENT_KEY .. ".first") then
+            obs.obs_data_set_string(data, SEGMENT_KEY .. ".first", STATE.current_recording_file or "")
+        end
+        obs.obs_data_set_string(data, SEGMENT_KEY, path)
+    end
+    obs.obs_data_release(data)
 end
 
 local on_recording_file_changed
@@ -1096,6 +1145,7 @@ on_recording_file_changed = function(calldata)
                 and next_file and next_file ~= ""
             queue_file(previous, "recording", recording_file_context(dirname(previous)), notify)
         end
+        if next_file and next_file ~= "" then remember_segment(next_file) end
         STATE.current_recording_file = next_file
         if next_file and next_file ~= "" and next_file ~= previous and split_active() then
             STATE.current_segment = STATE.split_requested or STATE.focus_context
@@ -1118,7 +1168,10 @@ local function connect_recording()
     obs.signal_handler_connect(handler, "file_changed", on_recording_file_changed)
     STATE.recording_output = output
     STATE.recording_signal_handler = handler
-    STATE.current_recording_file = recording_current_file(output)
+    -- On reload the output may already have switched to another segment.
+    local path = last_path(frontend.obs_frontend_get_last_recording)
+    if not path or path == "" then path = recording_current_file(output) end
+    STATE.current_recording_file = segment_path(path)
     return true
 end
 
@@ -1138,7 +1191,7 @@ end
 
 local function on_recording_stopped()
     local path = STATE.current_recording_file
-    if not path or path == "" then path = obs.obs_frontend_get_last_recording() end
+    if not path or path == "" then path = segment_path(last_path(frontend.obs_frontend_get_last_recording)) end
     if path and path ~= "" then
         queue_file(path, "recording", recording_file_context(dirname(path)))
     end
@@ -1182,6 +1235,7 @@ local function on_frontend_event(event)
             rescan_sources()
         end
     elseif event == obs.OBS_FRONTEND_EVENT_RECORDING_STARTING then
+        remember_segment(nil)
         release_split()
         configure_split()
     elseif event == obs.OBS_FRONTEND_EVENT_RECORDING_STARTED then
@@ -1191,11 +1245,13 @@ local function on_frontend_event(event)
     elseif event == obs.OBS_FRONTEND_EVENT_RECORDING_STOPPED then
         if CONFIG.enabled then
             on_recording_stopped()
+        else
+            disconnect_recording()
         end
         release_split()
     elseif event == obs.OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED then
         if CONFIG.enabled then
-            local path = obs.obs_frontend_get_last_replay()
+            local path = last_path(frontend.obs_frontend_get_last_replay)
             if path and path ~= "" then
                 refresh_focus_now()
                 queue_file(path, "replay", snapshot_context())
@@ -1203,7 +1259,7 @@ local function on_frontend_event(event)
         end
     elseif event == obs.OBS_FRONTEND_EVENT_SCREENSHOT_TAKEN then
         if CONFIG.enabled then
-            local path = obs.obs_frontend_get_last_screenshot()
+            local path = last_path(frontend.obs_frontend_get_last_screenshot)
             if path and path ~= "" then
                 refresh_focus_now()
                 queue_file(path, "screenshot", snapshot_context())
@@ -1221,7 +1277,7 @@ end
 
 local function read_settings(settings)
     if not settings then return end
-    CONFIG.enabled = obs.obs_data_get_bool(settings, "enabled")
+    CONFIG.enabled = start_move ~= nil and obs.obs_data_get_bool(settings, "enabled")
     CONFIG.auto_split = obs.obs_data_get_bool(settings, "auto_split")
     CONFIG.notify_split = obs.obs_data_get_bool(settings, "notify_split")
 end
@@ -1249,8 +1305,10 @@ function script_properties()
 end
 
 function script_load(settings)
+    load_helper()
     init_locale()
     read_settings(settings)
+    if not start_move then return end
     rescan_sources()
     if bridge_open() then
         bridge_drain()
@@ -1269,9 +1327,9 @@ function script_update(settings)
     status_update()
     if not CONFIG.enabled or not split_active() then STATE.split_requested = nil end
     if not CONFIG.enabled then
-        STATE.queue = {}
-        STATE.seen = {}
-        disconnect_recording()
+        STATE.source_refresh_pending = true
+        clear_queue()
+        if not recording_active() then disconnect_recording() end
         STATE.current_segment = nil
         STATE.active_context = nil
         STATE.last_focus_key = nil
@@ -1305,7 +1363,7 @@ function script_update(settings)
 end
 
 function script_save(settings)
-    obs.obs_data_set_bool(settings, "enabled", CONFIG.enabled)
+    if start_move then obs.obs_data_set_bool(settings, "enabled", CONFIG.enabled) end
     obs.obs_data_set_bool(settings, "auto_split", CONFIG.auto_split)
     obs.obs_data_set_bool(settings, "notify_split", CONFIG.notify_split)
 end
@@ -1316,10 +1374,11 @@ function script_tick(seconds)
             bridge_drain()
         end
         if #STATE.queue > 0 then
-            STATE.queue = {}
+            clear_queue()
         end
         return
     end
+    if scene_watch ~= nil and changed(scene_watch) ~= 0 then STATE.source_refresh_pending = true end
     if STATE.source_refresh_pending then
         STATE.source_refresh_pending = false
         pcall(rescan_sources)
@@ -1342,14 +1401,14 @@ end
 function script_unload()
     pcall(release_split)
     pcall(disconnect_recording)
-    pcall(release_source_signals)
+    clear_queue()
+    release_source_signals()
+    if watch_module ~= nil then kernel32.FreeLibrary(watch_module); watch_module = nil end
     if default_loc then pcall(obs.obs_data_release, default_loc); default_loc = nil end
     if current_loc then pcall(obs.obs_data_release, current_loc); current_loc = nil end
     pcall(bridge_close)
     pcall(status_close)
     pcall(moved_close)
-    STATE.queue = {}
-    STATE.seen = {}
     STATE.focus_hwnd = nil
     STATE.focus_context = nil
     STATE.active_context = nil

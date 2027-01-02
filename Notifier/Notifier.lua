@@ -1,22 +1,27 @@
+local ffi = require("ffi")
+ffi.cdef[[unsigned long GetCurrentProcessId(void);]]
+local ipc_suffix = "_" .. tostring(ffi.C.GetCurrentProcessId())
 local obs = obslua
 local LOCALE_NAME = "Notifier"
-local SFO_STATUS_NAME = "Local\\OBS_SFO_Status_v1"
+local SFO_STATUS_NAME = "Local\\OBS_SFO_Status_v1" .. ipc_suffix
 local SFO_STATUS_SIZE = 16
-local SFO_MOVED_NAME = "Local\\OBS_SFO_Moved_v1"
+local SFO_MOVED_NAME = "Local\\OBS_SFO_Moved_v1" .. ipc_suffix
 local SFO_MOVED_HEADER = 8
 local SFO_MOVED_SLOT = 2048
 local SFO_MOVED_SLOTS = 128
 local SFO_MOVED_TOTAL = SFO_MOVED_HEADER + SFO_MOVED_SLOT * SFO_MOVED_SLOTS
 local SFO_MOVED_PAYLOAD_MAX = SFO_MOVED_SLOT - 12
-local BPR_NOTIFY_NAME = "Local\\OBS_BPR_Notify_v1"
-local EFC_NOTIFY_NAME = "Local\\OBS_EFC_Notify_v1"
+local BPR_NOTIFY_NAME = "Local\\OBS_BPR_Notify_v1" .. ipc_suffix
+local EFC_NOTIFY_NAME = "Local\\OBS_EFC_Notify_v1" .. ipc_suffix
 local CLIP_NOTIFY_HEADER = 8
 local CLIP_NOTIFY_SLOT = 1024
 local CLIP_NOTIFY_SLOTS = 128
 local CLIP_NOTIFY_TOTAL = CLIP_NOTIFY_HEADER + CLIP_NOTIFY_SLOT * CLIP_NOTIFY_SLOTS
 local CLIP_NOTIFY_PAYLOAD_MAX = CLIP_NOTIFY_SLOT - 8
 local UTF8_CP = 65001
-local WND_CLASS_NAME = "NotifierAlertBox"
+local WND_CLASS_NAME = "NotifierAlertBox" .. ipc_suffix
+local PROBE_TIMEOUT_MS = 10000
+local MOVE_TIMEOUT_MS = 35000 -- SFO retries moves for up to 30 seconds.
 local WND_TITLE_NAME = "NotifierAlert"
 
 local CONFIG = {
@@ -63,7 +68,6 @@ local STATE = {
     backbuffer_h = 0
 }
 
-local ffi = require("ffi")
 
 ffi.cdef[[
     typedef void* HANDLE;
@@ -134,6 +138,7 @@ ffi.cdef[[
     DWORD GetModuleFileNameW(HINSTANCE, wchar_t*, DWORD);
     BOOL CreateProcessW(LPCWSTR, wchar_t*, void*, void*, BOOL, DWORD, void*, LPCWSTR, STARTUPINFOW*, PROCESS_INFORMATION*);
     DWORD WaitForSingleObject(HANDLE, DWORD);
+    BOOL TerminateProcess(HANDLE, UINT);
     BOOL GetExitCodeProcess(HANDLE, DWORD*);
     typedef LRESULT (*WNDPROC)(HWND, UINT, WPARAM, LPARAM);
 
@@ -202,6 +207,24 @@ ffi.cdef[[
     BOOL FindNextFileW(HANDLE, void*);
     BOOL FindClose(HANDLE);
 ]]
+
+-- The frontend returns bstrdup() strings. OBS 33.1's Lua wrapper does not
+-- mark these getters as %newobject, so copy and release the native result.
+ffi.cdef[[
+    char *obs_frontend_get_last_recording(void);
+    char *obs_frontend_get_last_replay(void);
+    char *obs_frontend_get_last_screenshot(void);
+    void bfree(void *);
+]]
+local frontend = ffi.load("obs-frontend-api")
+local libobs = ffi.load("obs")
+local function last_path(getter)
+    local ptr = getter()
+    if ptr == nil then return nil end
+    local path = ffi.string(ptr)
+    libobs.bfree(ptr)
+    return path
+end
 
 local kernel32 = ffi.load("kernel32")
 local user32 = ffi.load("user32")
@@ -688,7 +711,7 @@ end
 
 local function paint_popup()
     if STATE.popup_hwnd == nil then return end
-    if not user32.IsWindow(STATE.popup_hwnd) then return end
+    if user32.IsWindow(STATE.popup_hwnd) == 0 then return end
     if STATE.title_font == nil or STATE.body_font == nil or STATE.meta_font == nil then return end
     local hdc = user32.GetDC(STATE.popup_hwnd)
     if hdc == nil then return end
@@ -847,7 +870,7 @@ local function ensure_notification_class()
 end
 
 local function ensure_notification_window(allow_create)
-    if STATE.popup_hwnd and user32.IsWindow(STATE.popup_hwnd) then
+    if STATE.popup_hwnd and user32.IsWindow(STATE.popup_hwnd) ~= 0 then
         return STATE.popup_hwnd
     end
     if STATE.popup_hwnd then
@@ -1076,6 +1099,7 @@ local function play_alert()
 end
 
 local function enqueue_alert(title, body, meta)
+    if #STATE.alert_queue >= 128 then table.remove(STATE.alert_queue, 2) end
     STATE.alert_queue[#STATE.alert_queue + 1] = {title = title or "", body = body or "", meta = meta or ""}
 end
 
@@ -1093,13 +1117,19 @@ local function advance_queue()
         if not m.started then
             m.started = true
             m.proc = start_probe(m.path)
+            m.deadline = timestamp_ms() + PROBE_TIMEOUT_MS
         end
         local duration = m.fallback
         if m.proc ~= nil then
-            if kernel32.WaitForSingleObject(m.proc, 0) == 258 then return end
-            local code = ffi.new("DWORD[1]")
-            if kernel32.GetExitCodeProcess(m.proc, code) ~= 0 and code[0] > 0 and code[0] < 2000000000 then
-                duration = math.floor(code[0]/1000 + 0.5)
+            local state = kernel32.WaitForSingleObject(m.proc, 0)
+            if state == 258 and timestamp_ms() < m.deadline then return end
+            if state == 0 then
+                local code = ffi.new("DWORD[1]")
+                if kernel32.GetExitCodeProcess(m.proc, code) ~= 0 and code[0] > 0 and code[0] < 2000000000 then
+                    duration = math.floor(code[0]/1000 + 0.5)
+                end
+            else
+                kernel32.TerminateProcess(m.proc, 1)
             end
             kernel32.CloseHandle(m.proc)
             m.proc = nil
@@ -1155,7 +1185,7 @@ local function step_animation()
         end
         return
     end
-    if STATE.popup_hwnd == nil or not user32.IsWindow(STATE.popup_hwnd) then
+    if STATE.popup_hwnd == nil or user32.IsWindow(STATE.popup_hwnd) == 0 then
         STATE.active_alert.visual_done = true
         if now >= STATE.sound_deadline then
             STATE.active_alert = nil
@@ -1220,7 +1250,7 @@ local function meta_for_final(pending, final_path)
 end
 
 local function enqueue_pending(title, path, media_type, nominal)
-    STATE.pending[path] = {title = title, media_type = media_type, nominal = nominal}
+    STATE.pending[path] = {deadline = timestamp_ms() + MOVE_TIMEOUT_MS, title = title, media_type = media_type, nominal = nominal}
 end
 
 local function pending_moved_target(ev)
@@ -1246,31 +1276,51 @@ local function handle_obs_event(kind, path, media_type)
     end
 end
 
+-- SimpleOutput does not forward file_changed to the frontend. Keep the
+-- confirmed segment in process-local OBS data across Lua reloads.
+local SEGMENT_KEY = "Dulcet.SFO.segment.v1"
+local function segment_path(original)
+    if not original or original == "" then return original end
+    local data = obs.obs_get_private_data()
+    if not data then return original end
+    local first = obs.obs_data_get_string(data, SEGMENT_KEY .. ".first")
+    local current = obs.obs_data_get_string(data, SEGMENT_KEY)
+    obs.obs_data_release(data)
+    if first == original and current and current ~= "" then return current end
+    return original
+end
+
 local function on_frontend_event(event)
     if STATE.exiting then return end
     if event == obs.OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED then
-        local path = obs.obs_frontend_get_last_replay()
+        local path = last_path(frontend.obs_frontend_get_last_replay)
         handle_obs_event(title_for_replay(), path, "replay")
     elseif event == obs.OBS_FRONTEND_EVENT_RECORDING_STOPPED then
-        local path = obs.obs_frontend_get_last_recording()
+        local path = last_path(frontend.obs_frontend_get_last_recording)
+        if sfo_status_read().live then path = segment_path(path) end
         handle_obs_event(title_for_recording(), path, "recording")
     elseif event == obs.OBS_FRONTEND_EVENT_SCREENSHOT_TAKEN then
-        local path = obs.obs_frontend_get_last_screenshot()
+        local path = last_path(frontend.obs_frontend_get_last_screenshot)
         handle_obs_event(title_for_screenshot(), path, "screenshot")
     elseif event == obs.OBS_FRONTEND_EVENT_EXIT then
         STATE.exiting = true
     end
 end
 
-local function resolve_pending_if_sfo_down()
+local function resolve_pending()
     if next(STATE.pending) == nil then return end
     local sfo = sfo_status_read()
-    if sfo.live and sfo.enabled then return end
+    local now = timestamp_ms()
     for path, info in pairs(STATE.pending) do
-        local folder = basename(dirname(path))
-        enqueue_alert(info.title, body_saved_to(folder), meta_for_final(info, path))
+        if not sfo.live or not sfo.enabled or now >= info.deadline then
+            STATE.pending[path] = nil
+            if file_size(path) then
+                enqueue_alert(info.title, body_saved_to(basename(dirname(path))), meta_for_final(info, path))
+            else
+                enqueue_alert(info.title, getString("MoveUnknown"), "")
+            end
+        end
     end
-    STATE.pending = {}
 end
 
 local function process_sfo_moved_events()
@@ -1462,14 +1512,15 @@ function script_tick(seconds)
     pcall(process_bpr_notify_events)
     pcall(process_efc_notify_events)
     pcall(process_sfo_moved_events)
-    pcall(resolve_pending_if_sfo_down)
+    pcall(resolve_pending)
 end
 
 function script_unload()
     STATE.exiting = true
     pcall(obs.timer_remove, step_animation)
-    if STATE.popup_hwnd and user32.IsWindow(STATE.popup_hwnd) then
+    if STATE.popup_hwnd and user32.IsWindow(STATE.popup_hwnd) ~= 0 then
         pcall(user32.ShowWindow, STATE.popup_hwnd, WIN.SW_HIDE)
+        user32.DestroyWindow(STATE.popup_hwnd)
     end
     pcall(destroy_memdc)
     if STATE.title_font then pcall(gdi32.DeleteObject, STATE.title_font) end
@@ -1484,7 +1535,12 @@ function script_unload()
     STATE.popup_hinstance = nil
     STATE.pending = {}
     for _, item in ipairs(STATE.alert_queue) do
-        if type(item.meta) == "table" and item.meta.proc then kernel32.CloseHandle(item.meta.proc) end
+        if type(item.meta) == "table" and item.meta.proc then
+            if kernel32.WaitForSingleObject(item.meta.proc, 0) == 258 then
+                kernel32.TerminateProcess(item.meta.proc, 1)
+            end
+            kernel32.CloseHandle(item.meta.proc)
+        end
     end
     STATE.alert_queue = {}
     STATE.active_alert = nil

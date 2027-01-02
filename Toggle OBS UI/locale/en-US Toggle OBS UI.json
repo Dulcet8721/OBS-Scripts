@@ -2,6 +2,5 @@
   "ScriptDescription": " ",
   "GroupHotkeys": "OBS UI toggle hotkey settings",
   "ScriptWindowEnabled": "Open the «Scripts» window along with OBS UI",
-  "ScriptsWindowTitles": "Scripts",
   "HotkeyToggleOBSUI": "Toggle OBS UI"
 }

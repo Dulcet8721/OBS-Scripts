@@ -1,5 +1,7 @@
-local obs = obslua
 local ffi = require("ffi")
+ffi.cdef[[unsigned long GetCurrentProcessId(void);]]
+local ipc_suffix = "_" .. tostring(ffi.C.GetCurrentProcessId())
+local obs = obslua
 
 ffi.cdef[[
     typedef void* HANDLE;
@@ -42,10 +44,10 @@ ffi.cdef[[
     BOOL CreateProcessW(const wchar_t* lpApplicationName, wchar_t* lpCommandLine, void* lpProcessAttributes, void* lpThreadAttributes, BOOL bInheritHandles, DWORD dwCreationFlags, void* lpEnvironment, const wchar_t* lpCurrentDirectory, STARTUPINFOW* lpStartupInfo, PROCESS_INFORMATION* lpProcessInformation);
     DWORD GetExitCodeProcess(HANDLE hProcess, DWORD* lpExitCode);
     DWORD WaitForSingleObject(HANDLE hHandle, DWORD dwMilliseconds);
+    DWORD GetLastError(void);
     DWORD GetFileAttributesW(const wchar_t*);
     uint64_t GetTickCount64(void);
     BOOL CreatePipe(HANDLE*, HANDLE*, void*, DWORD);
-    DWORD GetCurrentProcessId(void);
     BOOL PeekNamedPipe(HANDLE, void*, DWORD, DWORD*, DWORD*, DWORD*);
     BOOL ReadFile(HANDLE, void*, DWORD, DWORD*, void*);
     BOOL TerminateProcess(HANDLE, UINT);
@@ -100,7 +102,7 @@ local encoders = {
     {id = "libsvtav1", label = "SVT-AV1", crf = "av1_crf", default = 48, max = 63, options = "-preset 8"}
 }
 local ffmpeg_path, encoder = "", encoders[1]
-local checked_path, available
+local checked_path, available, probe_job
 local LOCALE_BASENAME = "External FFmpeg Compress"
 local default_loc = nil
 local current_loc = nil
@@ -117,7 +119,7 @@ local comp_state = nil
 local ui_module, update_ui
 local refresh_needed = false
 
-local EFC_NOTIFY_NAME = "Local\\OBS_EFC_Notify_v1"
+local EFC_NOTIFY_NAME = "Local\\OBS_EFC_Notify_v1" .. ipc_suffix
 local EFC_NOTIFY_HEADER = 8
 local EFC_NOTIFY_SLOT = 1024
 local EFC_NOTIFY_SLOTS = 128
@@ -238,32 +240,46 @@ local function stop_process(job)
     kernel32.WaitForSingleObject(job.process, 2000)
 end
 
--- Probe the selected build once per path while the properties are open.
+-- Keep waits out of script_properties: OBS also needs the Lua mutex for video ticks.
+local function cancel_probe()
+    if not probe_job then return end
+    kernel32.TerminateProcess(probe_job.process, 1)
+    close_process(probe_job)
+    probe_job = nil
+end
+
 local function probe(path)
-    if not valid_exe(path) then
-        checked_path = nil
-        return {}
-    end
+    if probe_job and probe_job.path ~= path then cancel_probe() end
     if checked_path == path then return available end
+    if probe_job then return nil end
+    checked_path, available = nil, {}
+    if not valid_exe(path) then return available end
     local job = spawn(path, "-hide_banner -encoders")
-    if not job then return {} end
-    local output = ""
-    local deadline = tonumber(kernel32.GetTickCount64()) + 1500
-    while kernel32.WaitForSingleObject(job.process, 10) == 258 do
-        output = output .. read_output(job)
-        if tonumber(kernel32.GetTickCount64()) >= deadline then
-            stop_process(job)
-            close_process(job)
-            return {}
+    if not job then return available end
+    job.path, job.output = path, ""
+    job.deadline = tonumber(kernel32.GetTickCount64()) + 5000
+    probe_job = job
+    return nil
+end
+
+local function poll_probe()
+    local job = probe_job
+    if not job then return end
+    job.output = job.output .. read_output(job)
+    local state = kernel32.WaitForSingleObject(job.process, 0)
+    if state == 258 and tonumber(kernel32.GetTickCount64()) < job.deadline and #job.output < 1048576 then return end
+    checked_path, available = job.path, {}
+    if state == 0 then
+        local output = job.output .. read_output(job)
+        close_process(job)
+        probe_job = nil
+        for _, codec in ipairs(encoders) do
+            available[codec.id] = output:find("%s" .. codec.id .. "%s") ~= nil
         end
+    else
+        cancel_probe()
     end
-    output = output .. read_output(job)
-    close_process(job)
-    checked_path, available = path, {}
-    for _, codec in ipairs(encoders) do
-        available[codec.id] = output:find("%s" .. codec.id .. "%s") ~= nil
-    end
-    return available
+    if update_ui then update_ui(getString("GroupCompress"), "", "", "", -4) end
 end
 
 local function format_time(seconds)
@@ -383,8 +399,9 @@ local function compress_file()
     if not dir or not formats[ext] then return false end
     local attrs = kernel32.GetFileAttributesW(utf8_to_wide(path))
     if attrs == 0xffffffff or bit.band(attrs, 16) ~= 0 then return false end
-    checked_path = nil
-    if not probe(ffmpeg_path)[encoder.id] then
+    local supported = probe(ffmpeg_path)
+    if not supported then return false end
+    if not supported[encoder.id] then
         obs.script_log(obs.LOG_WARNING, "External FFmpeg Compress: " .. encoder.id .. " unavailable")
         return false
     end
@@ -393,11 +410,11 @@ local function compress_file()
     if use_resolution then options = options .. " -vf scale=-2:" .. resolution_value end
     if use_fps then options = options .. " -r " .. fps_value end
     if ext ~= "mp4" and ext ~= "mkv" then
-        name, ext = name .. ".mp4", "mp4"
+        name, ext = name:gsub("%.[^.]+$", ".mp4"), "mp4"
     end
     if ext == "mp4" then options = options .. " -movflags +faststart" end
     local output = dir .. "Compressed " .. name
-    -- Only replace a previous result once FFmpeg has finished writing the container.
+    -- Only publish a finished container. Never overwrite another compression.
     local temp = dir .. "EFC-" .. kernel32.GetCurrentProcessId() .. "-" .. tostring(obs.os_gettime_ns()) .. ".tmp"
     local job = {exe = ffmpeg_path, input = path, output = output, temp = temp, options = options,
                  muxer = formats[ext], progress = {}, started = tonumber(kernel32.GetTickCount64())}
@@ -419,7 +436,21 @@ local function close_job()
     display_progress()
 end
 
+local function publish(job)
+    local stem, ext = job.output:match("^(.*)(%.[^.]+)$")
+    local temp = utf8_to_wide(job.temp)
+    for i = 1, 10000 do
+        local path = i == 1 and job.output or (stem .. " (" .. i .. ")" .. ext)
+        local dest = utf8_to_wide(path)
+        if not dest then return end
+        if kernel32.MoveFileExW(temp, dest, 0) ~= 0 then return path end
+        local err = kernel32.GetLastError()
+        if err ~= 80 and err ~= 183 then return end
+    end
+end
+
 function script_tick(seconds)
+    poll_probe()
     local job = comp_state
     if not job then return end
     parse_output(job)
@@ -438,7 +469,8 @@ function script_tick(seconds)
     end
     local path = job.output
     if success and not job.cancelling then
-        success = kernel32.MoveFileExW(utf8_to_wide(job.temp), utf8_to_wide(path), 9) ~= 0
+        path = publish(job)
+        success = path ~= nil
     else
         success = false
     end
@@ -526,6 +558,7 @@ function script_defaults(settings)
 end
 
 function script_unload()
+    cancel_probe()
     if comp_state then
         stop_process(comp_state)
         close_job()
@@ -540,7 +573,6 @@ end
 
 function script_properties()
     init_locale()
-    checked_path = nil
     local props = obs.obs_properties_create()
     obs.obs_properties_add_text(props, "script_description_text", getString("ScriptDescription"), obs.OBS_TEXT_INFO)
     local tools = obs.obs_properties_create()
@@ -569,20 +601,25 @@ function script_properties()
         obs.obs_property_list_clear(codecs)
         local first
         for _, codec in ipairs(encoders) do
-            if supported[codec.id] then
+            if not supported or supported[codec.id] then
                 obs.obs_property_list_add_string(codecs, codec.label, codec.id)
                 first = first or codec.id
             end
         end
         obs.obs_property_set_visible(warning, not first)
         local selected = obs.obs_data_get_string(settings, "encoder")
-        if first and not supported[selected] then
+        if supported and first and not supported[selected] then
             obs.obs_data_set_string(settings, "encoder", first)
+            for _, codec in ipairs(encoders) do
+                if codec.id == first then encoder = codec end
+            end
         end
         return show_crf(settings)
     end
     if global_settings then refresh_encoders(global_settings) end
-    obs.obs_property_set_modified_callback(path_prop, function(_, _, settings) return refresh_encoders(settings) end)
+    obs.obs_property_set_modified_callback(path_prop, function(_, _, settings)
+        return refresh_encoders(settings)
+    end)
     obs.obs_property_set_modified_callback(codecs, function(_, _, settings) return show_crf(settings) end)
     local res_list = obs.obs_properties_add_list(g_compress, "resolution_value", getString("Resolution"), obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_INT)
     obs.obs_property_list_add_int(res_list, "144p", 144)

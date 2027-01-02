@@ -64,7 +64,9 @@ typedef struct {
 typedef struct {
     Packet *input;
     atomic_uint head, tail, dropped;
-    atomic_bool stop, drained;
+    atomic_bool stop, drained, cancel;
+    atomic_uint progress;
+    CONDITION_VARIABLE native_done;
     HANDLE ingest, writer, input_event, write_event;
     int64_t max_time, max_size;
     Ring ring;
@@ -74,6 +76,7 @@ typedef struct {
     Interval history[HISTORY];
     _Atomic int64_t last_video_sys;
     int64_t native_pending;
+    ULONGLONG native_deadline;
 } Engine;
 
 static INIT_ONCE init_once = INIT_ONCE_STATIC_INIT;
@@ -145,6 +148,7 @@ static void reset_ring(Engine *e)
     ++e->epoch;
     e->saved = 0;
     e->native_pending = 0;
+    WakeAllConditionVariable(&e->native_done);
     LeaveCriticalSection(&e->lock);
 }
 
@@ -285,6 +289,8 @@ static void native_saving(void *data, void *params)
     Engine *e = data;
     EnterCriticalSection(&e->lock);
     e->native_pending = atomic_load_explicit(&e->last_video_sys, memory_order_relaxed);
+    e->native_deadline = GetTickCount64() + 5000;
+    WakeAllConditionVariable(&e->native_done);
     LeaveCriticalSection(&e->lock);
 }
 
@@ -296,6 +302,7 @@ static void native_saved(void *data, void *params)
     if (e->native_pending) {
         remember(e,e->native_pending - e->max_time,e->native_pending);
         e->native_pending = 0;
+        WakeAllConditionVariable(&e->native_done);
     }
     LeaveCriticalSection(&e->lock);
 }
@@ -310,31 +317,40 @@ API void bpr_watch(Engine *e, void *handler, int enable)
 
 static unsigned select_start(Engine *e, Job *j)
 {
-    int64_t target = j->start;
+    unsigned first = 0;
     if (j->req.protect) {
+        // snapshot() already rounded the requested start down to a keyframe.
+        int64_t start = j->packets[0].sys_dts_usec;
+        int64_t boundary = INT64_MIN;
         EnterCriticalSection(&e->lock);
+        // OBS only signals "saved" on success. Never commit an unconfirmed cut.
+        while (j->epoch == e->epoch && e->native_pending && e->native_pending >= start &&
+               e->native_pending - e->max_time <= j->end && !e->stop) {
+            ULONGLONG tick = GetTickCount64();
+            if (tick >= e->native_deadline) break;
+            // Keep the timestamp for a late success, but don't wait again after expiry.
+            if (!SleepConditionVariableCS(&e->native_done, &e->lock, (DWORD)(e->native_deadline - tick))) break;
+        }
         if (j->epoch == e->epoch) {
-            for (unsigned pass=0; pass<2; ++pass) {
-                for (unsigned i=0; i<e->saved; ++i) {
-                    Interval a = e->history[i];
-                    if (a.start <= target && a.end > target) target = a.end;
-                }
-                int64_t t = e->native_pending;
-                if (!t || t <= target || t-e->max_time > target) break;
-                target = t;
+            for (unsigned i = 0; i < e->saved; ++i) {
+                Interval a = e->history[i];
+                if (a.start <= j->end && a.end >= start && a.end > boundary)
+                    boundary = a.end;
             }
         }
         LeaveCriticalSection(&e->lock);
+        if (boundary >= j->end - 1) {
+            j->result.status = 2;
+            return 0;
+        }
+        // Keep the entire junction, even if the previous GOP partially repeats.
+        if (boundary > start) {
+            first = j->count - 1;
+            while (first && (!key(&j->packets[first]) ||
+                   j->packets[first].sys_dts_usec > boundary)) --first;
+        }
     }
-    BprResult *r = &j->result;
-    if (target > j->start && target >= j->end-1) {
-        r->status = 2;
-        return 0;
-    }
-    unsigned first = j->count-1;
-    while (first && (!key(&j->packets[first]) || j->packets[first].sys_dts_usec > target)) --first;
-    int64_t actual = j->packets[first].sys_dts_usec;
-    j->start = actual < target ? actual : target;
+    j->start = j->packets[first].sys_dts_usec;
     return first;
 }
 
@@ -465,7 +481,7 @@ static bool add_stream(AVFormatContext *ctx, BprRequest *q, int i, AVRational *t
     return true;
 }
 
-static int write_packets(AVFormatContext *ctx, Job *j, unsigned first, AVRational *tb)
+static int write_packets(Engine *e, AVFormatContext *ctx, Job *j, unsigned first, AVRational *tb)
 {
     AVPacket *pkt = av_packet_alloc();
     if (!pkt) return -12;
@@ -475,6 +491,7 @@ static int write_packets(AVFormatContext *ctx, Job *j, unsigned first, AVRationa
     bool started[7] = {true};
     int ret = 0;
     for (unsigned k=first; k<j->count; k++) {
+        if (e->cancel) { ret = -1; break; }
         Packet *p = j->packets+k;
         int i = 0;
         if (p->type != VIDEO) {
@@ -496,13 +513,14 @@ static int write_packets(AVFormatContext *ctx, Job *j, unsigned first, AVRationa
         pkt->dts = av_rescale_q_rnd((p->dts-offset[i])/tb[i].num,tb[i],out,8197);
         ret = av_interleaved_write_frame(ctx,pkt);
         if (ret < 0) break;
+        if (!(k % 64)) ++e->progress;
         if ((k-first+1)%BATCH == 0 && k+1 < j->count) SwitchToThread();
     }
     av_packet_free(&pkt);
     return ret;
 }
 
-static void write_clip(Job *j, unsigned first)
+static void write_clip(Engine *e, Job *j, unsigned first)
 {
     BprRequest *q = &j->req;
     BprResult *r = &j->result;
@@ -526,7 +544,7 @@ static void write_clip(Job *j, unsigned first)
         if (*q->options) CHECK(av_dict_parse_string(&opts,q->options,"="," ",0));
     }
     CHECK(avformat_write_header(ctx,&opts));
-    CHECK(write_packets(ctx,j,first,tb));
+    CHECK(write_packets(e,ctx,j,first,tb));
     CHECK(av_write_trailer(ctx));
 cleanup:
     av_dict_free(&opts);
@@ -560,9 +578,11 @@ static unsigned __stdcall writer_main(void *arg)
             continue;
         }
         BprResult *r = &j->result;
+        if (e->cancel) r->status = -2;
         if (!r->status) {
             unsigned first = select_start(e,j);
-            if (!r->status) write_clip(j,first);
+            if (!r->status) write_clip(e,j,first);
+            ++e->progress;
         }
         for (unsigned i=0; i<j->count; i++) obs_encoder_packet_release(j->packets+i);
         free(j->packets);
@@ -621,14 +641,27 @@ API int bpr_poll(Engine *e, BprResult *out)
 
 API void bpr_stop(Engine *e)
 {
+    EnterCriticalSection(&e->lock);
     e->stop = true;
+    WakeAllConditionVariable(&e->native_done);
+    LeaveCriticalSection(&e->lock);
     SetEvent(e->input_event);
 }
 
 API int bpr_finished(Engine *e, int wait)
 {
     HANDLE handles[] = {e->ingest,e->writer};
-    return WaitForMultipleObjects(2,handles,TRUE,wait ? INFINITE : 0) == WAIT_OBJECT_0;
+    // Never unmap this DLL under a live worker. Only cancel a stalled writer
+    // during unload, not a long export that is still making progress.
+    for (;;) {
+        unsigned before = e->progress;
+        DWORD rc = WaitForMultipleObjects(2,handles,TRUE,wait ? (e->cancel ? 250 : 15000) : 0);
+        if (rc != WAIT_TIMEOUT || !wait) return rc == WAIT_OBJECT_0;
+        if (before == e->progress) {
+            e->cancel = true;
+            CancelSynchronousIo(e->writer);
+        }
+    }
 }
 
 static void cleanup(Engine *e)
@@ -654,6 +687,7 @@ API Engine *bpr_create(int64_t max_time, int64_t max_size)
     Engine *e = calloc(1,sizeof(Engine));
     if (!e) return NULL;
     InitializeCriticalSection(&e->lock);
+    InitializeConditionVariable(&e->native_done);
     e->max_time = max_time > 0 ? max_time : 0;
     e->max_size = max_size > 0 ? max_size : 0;
     e->input = malloc(QSIZE*sizeof(Packet));
