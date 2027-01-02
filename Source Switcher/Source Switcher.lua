@@ -1063,11 +1063,16 @@ function script_properties()
     obs.obs_properties_add_bool(g_switcher_toggles, "display_check_enabled", getString("DisplayCheckEnabled"))
     obs.obs_properties_add_group(props, "group_switcher_toggles", getString("GroupSwitcherManagement"), obs.OBS_GROUP_NORMAL, g_switcher_toggles)
     local g_switcher = obs.obs_properties_create()
-    obs.obs_properties_add_text(g_switcher, "display_source", getString("DisplaySource"), obs.OBS_TEXT_DEFAULT)
-    obs.obs_properties_add_text(g_switcher, "game_source", getString("GameSource"), obs.OBS_TEXT_DEFAULT)
-    obs.obs_properties_add_text(g_switcher, "window_sources", getString("WindowSources"), obs.OBS_TEXT_DEFAULT)
-    obs.obs_properties_add_text(g_switcher, "blacklist", getString("Blacklist"), obs.OBS_TEXT_DEFAULT)
-    obs.obs_properties_add_text(g_switcher, "scene_blacklist", getString("SceneBlacklist"), obs.OBS_TEXT_DEFAULT)
+    local function add_field(name, key)
+        local field = obs.obs_properties_add_text(g_switcher, name, getString(key), obs.OBS_TEXT_DEFAULT)
+        obs.obs_property_set_long_description(field, getString(key .. "Hint"))
+    end
+
+    add_field("display_source", "DisplaySource")
+    add_field("game_source", "GameSource")
+    add_field("window_sources", "WindowSources")
+    add_field("blacklist", "Blacklist")
+    add_field("scene_blacklist", "SceneBlacklist")
     obs.obs_properties_add_group(props, "group_switcher", getString("GroupSwitcherSettings"), obs.OBS_GROUP_NORMAL, g_switcher)
     return props
 end
