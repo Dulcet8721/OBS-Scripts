@@ -6,13 +6,13 @@
   "DisplayCheckEnabled": "Enable screen capture source verification",
   "GroupSwitcherSettings": "Source switcher settings",
   "DisplaySource": "Display capture source name",
-  "DisplaySourceHint": "Case-sensitive.",
+  "DisplaySourceHint": "Case-sensitive",
   "GameSource": "Game capture source name",
-  "GameSourceHint": "Case-sensitive.",
+  "GameSourceHint": "Case-sensitive",
   "WindowSources": "Window capture source names",
-  "WindowSourcesHint": "Separate names with commas. Case-sensitive.",
+  "WindowSourcesHint": "Supports comma-separated input\nCase-sensitive",
   "Blacklist": "Game capture source blacklist processes",
-  "BlacklistHint": "Separate names with commas. Case-insensitive.",
+  "BlacklistHint": "Supports comma-separated input\nCase-insensitive",
   "SceneBlacklist": "Source switcher scene blacklist",
-  "SceneBlacklistHint": "Separate names with commas. Case-sensitive."
+  "SceneBlacklistHint": "Supports comma-separated input\nCase-sensitive"
 }
