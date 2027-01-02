@@ -66,7 +66,6 @@ typedef struct {
     atomic_uint head, tail, dropped;
     atomic_bool stop, drained, cancel;
     atomic_uint progress;
-    CONDITION_VARIABLE native_done;
     HANDLE ingest, writer, input_event, write_event;
     int64_t max_time, max_size;
     Ring ring;
@@ -75,8 +74,6 @@ typedef struct {
     unsigned epoch, jobs, saved;
     Interval history[HISTORY];
     _Atomic int64_t last_video_sys;
-    int64_t native_pending;
-    ULONGLONG native_deadline;
 } Engine;
 
 static INIT_ONCE init_once = INIT_ONCE_STATIC_INIT;
@@ -147,8 +144,6 @@ static void reset_ring(Engine *e)
     EnterCriticalSection(&e->lock);
     ++e->epoch;
     e->saved = 0;
-    e->native_pending = 0;
-    WakeAllConditionVariable(&e->native_done);
     LeaveCriticalSection(&e->lock);
 }
 
@@ -288,22 +283,9 @@ static void native_saving(void *data, void *params)
     (void)params;
     Engine *e = data;
     EnterCriticalSection(&e->lock);
-    e->native_pending = atomic_load_explicit(&e->last_video_sys, memory_order_relaxed);
-    e->native_deadline = GetTickCount64() + 5000;
-    WakeAllConditionVariable(&e->native_done);
-    LeaveCriticalSection(&e->lock);
-}
-
-static void native_saved(void *data, void *params)
-{
-    (void)params;
-    Engine *e = data;
-    EnterCriticalSection(&e->lock);
-    if (e->native_pending) {
-        remember(e,e->native_pending - e->max_time,e->native_pending);
-        e->native_pending = 0;
-        WakeAllConditionVariable(&e->native_done);
-    }
+    // The native replay boundary is fixed at "saving", before disk I/O.
+    const int64_t end = atomic_load_explicit(&e->last_video_sys, memory_order_relaxed);
+    if (end) remember(e, end - e->max_time, end);
     LeaveCriticalSection(&e->lock);
 }
 
@@ -312,34 +294,26 @@ API void bpr_watch(Engine *e, void *handler, int enable)
     if (!handler) return;
     void (*watch)(void *, const char *, SignalCallback, void *) = enable ? signal_handler_connect : signal_handler_disconnect;
     watch(handler, "saving", native_saving, e);
-    watch(handler, "saved", native_saved, e);
 }
 
 static unsigned select_start(Engine *e, Job *j)
 {
     unsigned first = 0;
     if (j->req.protect) {
-        // snapshot() already rounded the requested start down to a keyframe.
-        int64_t start = j->packets[0].sys_dts_usec;
-        int64_t boundary = INT64_MIN;
+        // Trim only a saved prefix. A saved interval inside a longer
+        // request must not discard the unsaved footage before it.
+        const int64_t start = j->start;
+        int64_t boundary = start;
         EnterCriticalSection(&e->lock);
-        // OBS only signals "saved" on success. Never commit an unconfirmed cut.
-        while (j->epoch == e->epoch && e->native_pending && e->native_pending >= start &&
-               e->native_pending - e->max_time <= j->end && !e->stop) {
-            ULONGLONG tick = GetTickCount64();
-            if (tick >= e->native_deadline) break;
-            // Keep the timestamp for a late success, but don't wait again after expiry.
-            if (!SleepConditionVariableCS(&e->native_done, &e->lock, (DWORD)(e->native_deadline - tick))) break;
-        }
         if (j->epoch == e->epoch) {
             for (unsigned i = 0; i < e->saved; ++i) {
                 Interval a = e->history[i];
-                if (a.start <= j->end && a.end >= start && a.end > boundary)
+                if (a.start <= start && a.end > boundary)
                     boundary = a.end;
             }
         }
         LeaveCriticalSection(&e->lock);
-        if (boundary >= j->end - 1) {
+        if (boundary > start && boundary >= j->end - 1) {
             j->result.status = 2;
             return 0;
         }
@@ -641,10 +615,7 @@ API int bpr_poll(Engine *e, BprResult *out)
 
 API void bpr_stop(Engine *e)
 {
-    EnterCriticalSection(&e->lock);
     e->stop = true;
-    WakeAllConditionVariable(&e->native_done);
-    LeaveCriticalSection(&e->lock);
     SetEvent(e->input_event);
 }
 
@@ -687,7 +658,6 @@ API Engine *bpr_create(int64_t max_time, int64_t max_size)
     Engine *e = calloc(1,sizeof(Engine));
     if (!e) return NULL;
     InitializeCriticalSection(&e->lock);
-    InitializeConditionVariable(&e->native_done);
     e->max_time = max_time > 0 ? max_time : 0;
     e->max_size = max_size > 0 ? max_size : 0;
     e->input = malloc(QSIZE*sizeof(Packet));

@@ -102,7 +102,7 @@ local encoders = {
     {id = "libsvtav1", label = "SVT-AV1", crf = "av1_crf", default = 48, max = 63, options = "-preset 8"}
 }
 local ffmpeg_path, encoder = "", encoders[1]
-local checked_path, available, probe_job
+local checked_path, available, probe_job, hw_available
 local LOCALE_BASENAME = "External FFmpeg Compress"
 local default_loc = nil
 local current_loc = nil
@@ -248,18 +248,13 @@ local function cancel_probe()
     probe_job = nil
 end
 
-local function probe(path)
-    if probe_job and probe_job.path ~= path then cancel_probe() end
-    if checked_path == path then return available end
-    if probe_job then return nil end
-    checked_path, available = nil, {}
-    if not valid_exe(path) then return available end
-    local job = spawn(path, "-hide_banner -encoders")
-    if not job then return available end
-    job.path, job.output = path, ""
+local function probe(request, hardware)
+    local job = spawn(request.path, hardware and "-hide_banner -hwaccels" or "-hide_banner -encoders")
+    if not job then return false end
+    job.request, job.hardware, job.output = request, hardware, ""
     job.deadline = tonumber(kernel32.GetTickCount64()) + 5000
     probe_job = job
-    return nil
+    return true
 end
 
 local function poll_probe()
@@ -268,18 +263,43 @@ local function poll_probe()
     job.output = job.output .. read_output(job)
     local state = kernel32.WaitForSingleObject(job.process, 0)
     if state == 258 and tonumber(kernel32.GetTickCount64()) < job.deadline and #job.output < 1048576 then return end
-    checked_path, available = job.path, {}
+    local request = job.request
+    local output = ""
     if state == 0 then
-        local output = job.output .. read_output(job)
+        local code = ffi.new("DWORD[1]")
+        if kernel32.GetExitCodeProcess(job.process, code) ~= 0 and code[0] == 0 then
+            output = job.output .. read_output(job)
+        end
         close_process(job)
         probe_job = nil
-        for _, codec in ipairs(encoders) do
-            available[codec.id] = output:find("%s" .. codec.id .. "%s") ~= nil
-        end
     else
         cancel_probe()
     end
+    if request.path ~= ffmpeg_path or request.input ~= input_file or request.codec ~= encoder.id then return end
+    if job.hardware then
+        -- FFmpeg lists compiled methods. Actual decoder support depends on each input.
+        hw_available = output:find("[\r\n][%w_]+[\r\n]") ~= nil
+    else
+        -- This snapshot is for the properties UI only. Recheck even at the same path.
+        checked_path, available = request.path, {}
+        local first
+        for _, codec in ipairs(encoders) do
+            available[codec.id] = output:find("%s" .. codec.id .. "%s") ~= nil
+            if available[codec.id] then first = first or codec end
+        end
+        if first and hw_available == nil and use_hw_accel and probe(request, true) then return end
+    end
+    if not available[encoder.id] then
+        for _, codec in ipairs(encoders) do
+            if available[codec.id] then
+                encoder = codec
+                if global_settings then obs.obs_data_set_string(global_settings, "encoder", codec.id) end
+                break
+            end
+        end
+    end
     if update_ui then update_ui(getString("GroupCompress"), "", "", "", -4) end
+    return available[encoder.id]
 end
 
 local function format_time(seconds)
@@ -384,7 +404,7 @@ end
 
 local formats = {mp4="mp4", mov="mov", mkv="matroska", ts="mpegts", flv="flv"}
 
-local function compress_file()
+local function compress_file(ready)
     if comp_state then
         if not comp_state.cancelling and kernel32.TerminateProcess(comp_state.process, 1) ~= 0 then
             comp_state.cancelling = true
@@ -399,10 +419,11 @@ local function compress_file()
     if not dir or not formats[ext] then return false end
     local attrs = kernel32.GetFileAttributesW(utf8_to_wide(path))
     if attrs == 0xffffffff or bit.band(attrs, 16) ~= 0 then return false end
-    local supported = probe(ffmpeg_path)
-    if not supported then return false end
-    if not supported[encoder.id] then
-        obs.script_log(obs.LOG_WARNING, "External FFmpeg Compress: " .. encoder.id .. " unavailable")
+    if not ready then
+        if probe_job then cancel_probe() end
+        if valid_exe(ffmpeg_path) then
+            probe({path = ffmpeg_path, input = path, codec = encoder.id}, false)
+        end
         return false
     end
     local options = string.format("-c:v %s %s -crf %d -pix_fmt yuv420p",
@@ -410,15 +431,15 @@ local function compress_file()
     if use_resolution then options = options .. " -vf scale=-2:" .. resolution_value end
     if use_fps then options = options .. " -r " .. fps_value end
     if ext ~= "mp4" and ext ~= "mkv" then
-        name, ext = name:gsub("%.[^.]+$", ".mp4"), "mp4"
+        name, ext = name .. ".mp4", "mp4"
     end
     if ext == "mp4" then options = options .. " -movflags +faststart" end
     local output = dir .. "Compressed " .. name
-    -- Only publish a finished container. Never overwrite another compression.
+    -- Replace a previous result only after the new container is complete.
     local temp = dir .. "EFC-" .. kernel32.GetCurrentProcessId() .. "-" .. tostring(obs.os_gettime_ns()) .. ".tmp"
     local job = {exe = ffmpeg_path, input = path, output = output, temp = temp, options = options,
                  muxer = formats[ext], progress = {}, started = tonumber(kernel32.GetTickCount64())}
-    if not start_attempt(job, use_hw_accel) then
+    if not start_attempt(job, use_hw_accel and hw_available == true) then
         obs.script_log(obs.LOG_WARNING, "External FFmpeg Compress: unable to start FFmpeg")
         return false
     end
@@ -436,21 +457,8 @@ local function close_job()
     display_progress()
 end
 
-local function publish(job)
-    local stem, ext = job.output:match("^(.*)(%.[^.]+)$")
-    local temp = utf8_to_wide(job.temp)
-    for i = 1, 10000 do
-        local path = i == 1 and job.output or (stem .. " (" .. i .. ")" .. ext)
-        local dest = utf8_to_wide(path)
-        if not dest then return end
-        if kernel32.MoveFileExW(temp, dest, 0) ~= 0 then return path end
-        local err = kernel32.GetLastError()
-        if err ~= 80 and err ~= 183 then return end
-    end
-end
-
 function script_tick(seconds)
-    poll_probe()
+    if poll_probe() and not comp_state then compress_file(true) end
     local job = comp_state
     if not job then return end
     parse_output(job)
@@ -469,8 +477,7 @@ function script_tick(seconds)
     end
     local path = job.output
     if success and not job.cancelling then
-        path = publish(job)
-        success = path ~= nil
+        success = kernel32.MoveFileExW(utf8_to_wide(job.temp), utf8_to_wide(path), 9) ~= 0
     else
         success = false
     end
@@ -486,7 +493,7 @@ function script_tick(seconds)
 end
 
 function script_load(settings)
-    checked_path = nil
+    checked_path, hw_available = nil, nil
     init_locale()
     local dir = script_path():match("(.*[/\\])") or ""
     ui_module = kernel32.LoadLibraryW(utf8_to_wide(dir .. "EFCProgress.dll"))
@@ -597,7 +604,9 @@ function script_properties()
         return true
     end
     local function refresh_encoders(settings)
-        local supported = probe(obs.obs_data_get_string(settings, "ffmpeg_path"))
+        local path = obs.obs_data_get_string(settings, "ffmpeg_path")
+        if probe_job and probe_job.request.path ~= path then cancel_probe() end
+        local supported = checked_path == path and available or nil
         obs.obs_property_list_clear(codecs)
         local first
         for _, codec in ipairs(encoders) do
@@ -607,13 +616,6 @@ function script_properties()
             end
         end
         obs.obs_property_set_visible(warning, not first)
-        local selected = obs.obs_data_get_string(settings, "encoder")
-        if supported and first and not supported[selected] then
-            obs.obs_data_set_string(settings, "encoder", first)
-            for _, codec in ipairs(encoders) do
-                if codec.id == first then encoder = codec end
-            end
-        end
         return show_crf(settings)
     end
     if global_settings then refresh_encoders(global_settings) end
@@ -636,7 +638,7 @@ function script_properties()
     obs.obs_properties_add_bool(g_compress, "open_in_explorer", getString("OpenInExplorer"))
     local button = comp_state and getString("Cancel") or getString("CompressButton")
     if not update_ui then button = getString("CompressButton") .. " / " .. getString("Cancel") end
-    obs.obs_properties_add_button(g_compress, "compress_button", button, compress_file)
+    obs.obs_properties_add_button(g_compress, "compress_button", button, function() return compress_file(false) end)
     refresh_needed = true
     obs.obs_properties_add_group(props, "group_compress", getString("GroupCompress"), obs.OBS_GROUP_NORMAL, g_compress)
     return props

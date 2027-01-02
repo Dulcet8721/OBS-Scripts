@@ -7,10 +7,11 @@ ffi.cdef[[
     void *GetProcAddress(void*, const char*);
     int FreeLibrary(void*);
     typedef void (*toggle_ui_fn)(int);
+    typedef void (*cancel_ui_fn)(void);
 ]]
 
 local kernel32 = ffi.load("kernel32")
-local module, toggle
+local module, toggle, cancel
 local LOCALE_BASENAME = "Toggle OBS UI"
 local default_loc, current_loc
 local script_window_enabled = false
@@ -51,6 +52,8 @@ local function load_module()
     if module == nil then return end
     local proc = kernel32.GetProcAddress(module, "toggle_obs_ui")
     if proc ~= nil then toggle = ffi.cast("toggle_ui_fn", proc) end
+    local stop = kernel32.GetProcAddress(module, "cancel_obs_ui")
+    if stop ~= nil then cancel = ffi.cast("cancel_ui_fn", stop) end
 end
 
 local function toggle_obs_ui(pressed)
@@ -95,6 +98,7 @@ function script_defaults(settings)
 end
 
 function script_unload()
+    if cancel then cancel(); cancel = nil end
     toggle = nil
     if module ~= nil then kernel32.FreeLibrary(module); module = nil end
     if default_loc then pcall(obs.obs_data_release, default_loc); default_loc = nil end

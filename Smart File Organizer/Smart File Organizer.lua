@@ -46,6 +46,7 @@ local STATE = {
     last_focus_key = nil,
     auto_split_grace_until = 0,
     current_recording_file = nil,
+    has_split = false,
     recording_output = nil,
     recording_signal_handler = nil,
     event_callback = nil,
@@ -1038,7 +1039,9 @@ local function segment_path(original)
     local first = obs.obs_data_get_string(data, SEGMENT_KEY .. ".first")
     local current = obs.obs_data_get_string(data, SEGMENT_KEY)
     obs.obs_data_release(data)
-    if first == original and current and current ~= "" then return current end
+    if current and current ~= "" and (first == original or current == original) then
+        return current, true
+    end
     return original
 end
 
@@ -1067,6 +1070,7 @@ local function disconnect_recording()
     STATE.recording_output = nil
     STATE.recording_signal_handler = nil
     STATE.current_recording_file = nil
+    STATE.has_split = false
 end
 
 local function split_active()
@@ -1121,8 +1125,19 @@ local function release_split()
     obs.obs_output_release(output)
 end
 
-local function recording_file_context(directory)
-    local source = split_active() and STATE.current_segment or STATE.active_context
+local function recording_file_context(directory, changing_file)
+    local source = STATE.active_context
+    if split_active() and (STATE.split_requested or not changing_file) then
+        -- A focus-driven split closes the segment belonging to the old window.
+        source = STATE.current_segment
+    elseif changing_file or STATE.has_split then
+        -- Native splits close the file in the current foreground context.
+        -- Avoid calling scene APIs from the muxer's signal callback.
+        source = STATE.focus_context
+        if not source or user32.GetForegroundWindow() ~= STATE.focus_hwnd then
+            source = compute_focus_context()
+        end
+    end
     if source then
         return {known = true, matched = source.matched == true, folder = source.folder, exe = source.exe, base_dir = directory}
     end
@@ -1135,19 +1150,18 @@ on_recording_file_changed = function(calldata)
         if calldata and obs.calldata_string then
             next_file = obs.calldata_string(calldata, "next_file")
         end
-        if next_file and next_file:match("^[%a][%w+.-]*://") then next_file = nil end
-        if not next_file or next_file == "" then
-            next_file = recording_current_file(STATE.recording_output)
-        end
+        -- Both OBS muxers supply next_file. Output settings may still name
+        -- the very first file and cannot confirm a new segment.
+        if next_file and next_file:match("^[%a][%w+.-]*://") then return end
         local previous = STATE.current_recording_file
-        if previous and previous ~= "" and previous ~= next_file then
-            local notify = CONFIG.notify_split and split_active() and STATE.split_requested ~= nil
-                and next_file and next_file ~= ""
-            queue_file(previous, "recording", recording_file_context(dirname(previous)), notify)
+        if not next_file or next_file == "" or next_file == previous then return end
+        if previous and previous ~= "" then
+            queue_file(previous, "recording", recording_file_context(dirname(previous), true), CONFIG.notify_split)
         end
-        if next_file and next_file ~= "" then remember_segment(next_file) end
+        STATE.has_split = true
+        remember_segment(next_file)
         STATE.current_recording_file = next_file
-        if next_file and next_file ~= "" and next_file ~= previous and split_active() then
+        if split_active() then
             STATE.current_segment = STATE.split_requested or STATE.focus_context
             STATE.split_requested = nil
             STATE.last_focus_key = focus_key(STATE.current_segment)
@@ -1171,7 +1185,7 @@ local function connect_recording()
     -- On reload the output may already have switched to another segment.
     local path = last_path(frontend.obs_frontend_get_last_recording)
     if not path or path == "" then path = recording_current_file(output) end
-    STATE.current_recording_file = segment_path(path)
+    STATE.current_recording_file, STATE.has_split = segment_path(path)
     return true
 end
 

@@ -25,7 +25,7 @@ local NULL_HANDLE = ffi.cast("HANDLE", 0)
 local INVALID_HANDLE_VALUE = ffi.cast("HANDLE", -1)
 local NULL_HWND = ffi.cast("HWND", 0)
 local RESET_DELAY_MS = 3000
-local DISPLAY_CHECK_DELAY_MS = 500
+local DISPLAY_CHECK_TIMEOUT_MS = 3000
 local SCENE_EVENT_DEBOUNCE_MS = 200
 local LOCALE_BASENAME = "Source Switcher"
 local default_loc = nil
@@ -44,7 +44,6 @@ local capture_changed = false
 local reset_started = nil
 local cancel_display_check
 local last_foreground_hwnd = nil
-local pending_visibility_check = false
 local blacklist = {}
 local blacklist_str_val = ""
 local blacklist_active = false
@@ -204,16 +203,45 @@ local function set_visible(item, visible)
     end
 end
 
-local function source_names(str)
+local function quoted_name(str, pos)
+    local start = str:match('^%s*"()', pos)
+    if not start then return end
+    local cursor = start
+    while true do
+        local quote = str:find('"', cursor, true)
+        if not quote then return end
+        if str:sub(quote + 1, quote + 1) ~= '"' then
+            local after = str:match("^%s*,()", quote + 1) or str:match("^%s*()$", quote + 1)
+            if after then return str:sub(start, quote - 1):gsub('""', '"'), after end
+            return
+        end
+        cursor = quote + 2
+    end
+end
+
+local function parse_names(str)
     local names, seen = {}, {}
-    for value in str:gmatch("[^,]+") do
-        local name = value:match("^%s*(.-)%s*$")
+    local pos = 1
+    while pos <= #str do
+        local name, after = quoted_name(str, pos)
+        if not name then
+            name, after = str:match("^([^,]*),?()", pos)
+            name = name:match("^%s*(.-)%s*$")
+        end
+        pos = after
         if name ~= "" and not seen[name] then
             seen[name] = true
             table.insert(names, name)
         end
     end
     return names
+end
+
+local function source_names(str, items, kind)
+    -- Preserve exact names from single-source configurations.
+    local exact = items[str] and obs.obs_sceneitem_get_source(items[str])
+    if exact and obs.obs_source_get_id(exact) == kind then return {str} end
+    return parse_names(str)
 end
 
 local function get_process_name_from_hwnd(hwnd)
@@ -391,6 +419,7 @@ end
 
 local function on_scene_item_modified(cd)
     needs_refresh = true
+    needs_display_check = true
 end
 
 local function disconnect_scene_signals()
@@ -443,7 +472,7 @@ local function init_switcher_items(scene)
             if name and not items[name] then items[name] = item end
         end
     end
-    for _, name in ipairs(source_names(game_sources_str)) do
+    for _, name in ipairs(source_names(game_sources_str, items, "game_capture")) do
         local item = items[name]
         local source = item and obs.obs_sceneitem_get_source(item)
         if source and obs.obs_source_get_id(source) == "game_capture" then
@@ -468,7 +497,7 @@ local function init_switcher_items(scene)
             end
         end
     end
-    for _, name in ipairs(source_names(window_sources_str)) do
+    for _, name in ipairs(source_names(window_sources_str, items, "window_capture")) do
         local item = items[name]
         local source = item and obs.obs_sceneitem_get_source(item)
         if source and obs.obs_source_get_id(source) == "window_capture" then
@@ -502,13 +531,8 @@ end
 local function update_scene_blacklist(str)
     scene_blacklist = {}
     scene_blacklist_str_val = str or ""
-    if str and str ~= "" then
-        for name in string.gmatch(str, "[^,]+") do
-            local trimmed = name:match("^%s*(.-)%s*$")
-            if trimmed and trimmed ~= "" then
-                scene_blacklist[trimmed] = true
-            end
-        end
+    for _, name in ipairs(parse_names(scene_blacklist_str_val)) do
+        scene_blacklist[name] = true
     end
 end
 
@@ -539,73 +563,63 @@ local function refresh_switcher()
         start_reset()
     end
     last_foreground_hwnd = user32.GetForegroundWindow()
-    pending_visibility_check = false
     local process = get_process_name_from_hwnd(last_foreground_hwnd)
     blacklist_active = blacklist[process] == true
     apply_visibility_state(process)
-end
-
-local function release_pending_item(pending)
-    if not pending or not pending.item then return end
-    if type(obs.obs_sceneitem_release) == "function" then
-        pcall(obs.obs_sceneitem_release, pending.item)
-    end
 end
 
 cancel_display_check = function()
     if not display_check_pending then return end
     local pending = display_check_pending
     display_check_pending = nil
-    if pending.restore_hidden and pending.item then
-        pcall(obs.obs_sceneitem_set_visible, pending.item, false)
+    for _, source in pairs(pending.sources) do
+        obs.obs_source_dec_showing(source)
+        obs.obs_source_release(source)
     end
-    release_pending_item(pending)
 end
 
 local function check_display_source()
     cancel_display_check()
-    if not active then return end
     if not display_check_enabled then return end
-    if display_source_name == nil or display_source_name == "" then return end
-    local item = display_item
-    if not item then return end
-    if type(obs.obs_sceneitem_addref) ~= "function" then return end
-    obs.obs_sceneitem_addref(item)
-    local was_visible = obs.obs_sceneitem_visible(item)
-    if not was_visible then
-        obs.obs_sceneitem_set_visible(item, true)
+    local current = obs.obs_frontend_get_current_scene()
+    if not current then return end
+    local scene = obs.obs_scene_from_source(current)
+    local items = scene and obs.obs_scene_enum_items(scene)
+    obs.obs_source_release(current)
+    if not items then return end
+    local sources = {}
+    for _, item in ipairs(items) do
+        local source = obs.obs_sceneitem_get_source(item)
+        if source and obs.obs_source_get_id(source) == "monitor_capture" then
+            local name = obs.obs_source_get_name(source)
+            if name and not sources[name] then
+                -- win-capture checks obs_source_showing. Leave scene visibility untouched.
+                local ref = obs.obs_source_get_ref(source)
+                if ref then
+                    obs.obs_source_inc_showing(ref)
+                    sources[name] = ref
+                end
+            end
+        end
     end
-    display_check_pending = {
-        item = item,
-        start_time = now_ms(),
-        restore_hidden = not was_visible,
-    }
+    obs.sceneitem_list_release(items)
+    if next(sources) then display_check_pending = {sources = sources, start_time = now_ms()} end
 end
 
 local function tick_display_check()
     if not display_check_pending then return end
-    if now_ms() - display_check_pending.start_time < DISPLAY_CHECK_DELAY_MS then return end
     local pending = display_check_pending
-    display_check_pending = nil
-    local item = pending.item
-    if not item then return end
-    local source = obs.obs_sceneitem_get_source(item)
-    if source == nil then
-        release_pending_item(pending)
-        return
-    end
-    local width = obs.obs_source_get_width(source)
-    local height = obs.obs_source_get_height(source)
-    if width == 0 or height == 0 then
-        if obs.obs_frontend_open_source_properties ~= nil then
+    local expired = now_ms() - pending.start_time >= DISPLAY_CHECK_TIMEOUT_MS
+    for name, source in pairs(pending.sources) do
+        if obs.obs_source_get_width(source) > 0 and obs.obs_source_get_height(source) > 0 then
+            pending.sources[name] = nil
+            obs.obs_source_dec_showing(source)
+            obs.obs_source_release(source)
+        elseif expired and obs.obs_frontend_open_source_properties then
             obs.obs_frontend_open_source_properties(source)
         end
     end
-    if pending.restore_hidden then
-        obs.obs_sceneitem_set_visible(item, false)
-        if active then pending_visibility_check = true end
-    end
-    release_pending_item(pending)
+    if expired or not next(pending.sources) then cancel_display_check() end
 end
 
 local function handle_scene_identity_change()
@@ -635,7 +649,7 @@ local function handle_scene_identity_change()
 
     if refresh then
         needs_refresh = true
-        needs_display_check = not new_blacklisted
+        needs_display_check = true
     end
 end
 
@@ -680,6 +694,7 @@ end
 function script_tick(seconds)
     if scene_watch ~= nil and changed(scene_watch) ~= 0 then
         needs_refresh = true
+        needs_display_check = true
         cancel_display_check()
     end
     tick_display_check()
@@ -715,13 +730,12 @@ function script_tick(seconds)
     check_reset_timeout()
     local current_hwnd = user32.GetForegroundWindow()
     local focus_changed = current_hwnd ~= last_foreground_hwnd
-    if focus_changed or pending_visibility_check or capture_changed then
+    if focus_changed or capture_changed then
         local process = get_process_name_from_hwnd(current_hwnd)
         if is_valid_hwnd(current_hwnd) and not process and focus_changed and not capture_changed then return end
         if process or not is_valid_hwnd(current_hwnd) then
             last_foreground_hwnd = current_hwnd
         end
-        pending_visibility_check = false
         capture_changed = false
         blacklist_active = blacklist[process] == true
         if active and (focus_changed or blacklist_active) then
@@ -789,7 +803,8 @@ function script_update(settings)
         game_sources_str = new_game_sources
         needs_heavy_reinit = true
     end
-    if new_display_name ~= display_source_name then
+    local display_changed = new_display_name ~= display_source_name
+    if display_changed then
         display_source_name = new_display_name
         needs_heavy_reinit = true
     end
@@ -814,16 +829,18 @@ function script_update(settings)
         stretch_enabled = new_stretch
         needs_heavy_reinit = true
     end
-    if new_display_check ~= display_check_enabled then
+    local check_changed = new_display_check ~= display_check_enabled
+    if check_changed then
         display_check_enabled = new_display_check
+        cancel_display_check()
     end
     local switched_off = was_switcher_enabled and not switcher_enabled
     local switched_on = (not was_switcher_enabled) and switcher_enabled
     if initialized and (switched_off or needs_heavy_reinit) then
         refresh_switcher()
-        if switcher_enabled and (switched_on or current_scene_blacklist_changed) then
-            check_display_source()
-        end
+    end
+    if initialized and (check_changed or display_changed or switched_on or current_scene_blacklist_changed) then
+        check_display_source()
     end
 end
 
