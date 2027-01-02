@@ -16,7 +16,7 @@
   "UseResolution": "Change resolution",
   "FPSValue": "Frames per second",
   "UseFPS": "Change frames per second",
-  "OpenInExplorer": "Show file in explorer after compression          ",
+  "OpenInExplorer": "Show file in File Explorer after compression          ",
   "FFmpegPath": "FFmpeg path",
   "Encoder": "Video encoder",
   "MissingEncoder": "Select an ffmpeg.exe build with libx264 or libsvtav1."
