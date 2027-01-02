@@ -102,7 +102,9 @@ local encoders = {
     {id = "libsvtav1", label = "SVT-AV1", crf = "av1_crf", default = 48, max = 63, options = "-preset 8"}
 }
 local ffmpeg_path, encoder = "", encoders[1]
-local checked_path, available, probe_job, hw_available
+local checked_path, available, probe_job
+local hw_priority = { "cuda", "qsv", "d3d11va", "dxva2" }
+local hw_cache = {}
 local LOCALE_BASENAME = "External FFmpeg Compress"
 local default_loc = nil
 local current_loc = nil
@@ -248,10 +250,15 @@ local function cancel_probe()
     probe_job = nil
 end
 
-local function probe(request, hardware)
-    local job = spawn(request.path, hardware and "-hide_banner -hwaccels" or "-hide_banner -encoders")
+local function probe(request, device)
+    local args = "-hide_banner -encoders"
+    if device then
+        args = "-hide_banner -nostdin -loglevel quiet -init_hw_device " .. device ..
+            " -f lavfi -i nullsrc -t 0.1 -f null -"
+    end
+    local job = spawn(request.path, args)
     if not job then return false end
-    job.request, job.hardware, job.output = request, hardware, ""
+    job.request, job.device, job.output = request, device, ""
     job.deadline = tonumber(kernel32.GetTickCount64()) + 5000
     probe_job = job
     return true
@@ -264,7 +271,7 @@ local function poll_probe()
     local state = kernel32.WaitForSingleObject(job.process, 0)
     if state == 258 and tonumber(kernel32.GetTickCount64()) < job.deadline and #job.output < 1048576 then return end
     local request = job.request
-    local output = ""
+    local output
     if state == 0 then
         local code = ffi.new("DWORD[1]")
         if kernel32.GetExitCodeProcess(job.process, code) ~= 0 and code[0] == 0 then
@@ -276,18 +283,28 @@ local function poll_probe()
         cancel_probe()
     end
     if request.path ~= ffmpeg_path or request.input ~= input_file or request.codec ~= encoder.id then return end
-    if job.hardware then
-        -- FFmpeg lists compiled methods. Actual decoder support depends on each input.
-        hw_available = output:find("[\r\n][%w_]+[\r\n]") ~= nil
+    if job.device then
+        if output then table.insert(request.devices, job.device) end
     else
         -- This snapshot is for the properties UI only. Recheck even at the same path.
         checked_path, available = request.path, {}
-        local first
+        local found = false
         for _, codec in ipairs(encoders) do
-            available[codec.id] = output:find("%s" .. codec.id .. "%s") ~= nil
-            if available[codec.id] then first = first or codec end
+            available[codec.id] = output ~= nil and output:find("%s" .. codec.id .. "%s") ~= nil
+            if available[codec.id] then found = true end
         end
-        if first and hw_available == nil and use_hw_accel and probe(request, true) then return end
+        if found and use_hw_accel and not hw_cache[request.path] then
+            request.devices = {}
+            request.index = 0
+        end
+    end
+    -- Probe sequentially without blocking OBS. Only cache a completed scan.
+    if request.devices then
+        while request.index < #hw_priority do
+            request.index = request.index + 1
+            if probe(request, hw_priority[request.index]) then return end
+        end
+        hw_cache[request.path] = request.devices
     end
     if not available[encoder.id] then
         for _, codec in ipairs(encoders) do
@@ -368,7 +385,7 @@ local function show_in_explorer(path)
 end
 
 local function start_attempt(job, hw)
-    local accel = hw and " -hwaccel auto" or ""
+    local accel = hw and (" -hwaccel " .. hw) or ""
     local cmd = '-hide_banner -nostdin -nostats -progress pipe:1 -y' .. accel ..
         ' -i "' .. job.input .. '" -map 0:V:0 -map 0:a? -c:a copy ' .. job.options ..
         ' -f ' .. job.muxer .. ' "' .. job.temp .. '"'
@@ -379,6 +396,14 @@ local function start_attempt(job, hw)
     job.progress[0], job.progress[1] = -1, -1
     job.sample, job.speed = nil, nil
     return true
+end
+
+local function next_attempt(job)
+    while job.attempt <= #job.devices do
+        job.attempt = job.attempt + 1
+        if start_attempt(job, job.devices[job.attempt]) then return true end
+    end
+    return false
 end
 
 local function parse_output(job)
@@ -422,7 +447,7 @@ local function compress_file(ready)
     if not ready then
         if probe_job then cancel_probe() end
         if valid_exe(ffmpeg_path) then
-            probe({path = ffmpeg_path, input = path, codec = encoder.id}, false)
+            probe({path = ffmpeg_path, input = path, codec = encoder.id})
         end
         return false
     end
@@ -439,7 +464,9 @@ local function compress_file(ready)
     local temp = dir .. "EFC-" .. kernel32.GetCurrentProcessId() .. "-" .. tostring(obs.os_gettime_ns()) .. ".tmp"
     local job = {exe = ffmpeg_path, input = path, output = output, temp = temp, options = options,
                  muxer = formats[ext], progress = {}, started = tonumber(kernel32.GetTickCount64())}
-    if not start_attempt(job, use_hw_accel and hw_available == true) then
+    job.devices = use_hw_accel and hw_cache[ffmpeg_path] or {}
+    job.attempt = 0
+    if not next_attempt(job) then
         obs.script_log(obs.LOG_WARNING, "External FFmpeg Compress: unable to start FFmpeg")
         return false
     end
@@ -468,9 +495,9 @@ function script_tick(seconds)
     end
     local code = ffi.new("DWORD[1]")
     local success = kernel32.GetExitCodeProcess(job.process, code) ~= 0 and code[0] == 0
-    if not success and job.hw and not job.cancelling and job.progress[0] == -1 then
+    if not success and job.hw and not job.cancelling then
         local old = {process = job.process, pipe = job.pipe}
-        if start_attempt(job, false) then
+        if next_attempt(job) then
             close_process(old)
             return
         end
@@ -493,7 +520,7 @@ function script_tick(seconds)
 end
 
 function script_load(settings)
-    checked_path, hw_available = nil, nil
+    checked_path, hw_cache = nil, {}
     init_locale()
     local dir = script_path():match("(.*[/\\])") or ""
     ui_module = kernel32.LoadLibraryW(utf8_to_wide(dir .. "EFCProgress.dll"))
